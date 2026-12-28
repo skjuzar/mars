@@ -232,12 +232,26 @@ export async function resolveEmailTemplate(
   return BUILTIN_DEFAULTS[triggerType];
 }
 
+function escapeHtmlValue(val: string): string {
+  return val
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 export function renderTemplateString(
   template: string,
   vars: Record<string, string>
 ): string {
+  const isHtmlTemplate = /<(p|br|ul|ol|li|div|h[1-6])\b/i.test(template);
   return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, key) => {
-    return vars[key] ?? "";
+    const raw = vars[key] ?? "";
+    if (isHtmlTemplate && key !== "verification_link") {
+      return escapeHtmlValue(raw);
+    }
+    return raw;
   });
 }
 

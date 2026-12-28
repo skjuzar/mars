@@ -1,7 +1,7 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { decryptSecret } from "@/lib/encryption";
 
-export type ApiProvider = "brevo" | "resend" | "radar" | "jotform";
+export type ApiProvider = "brevo" | "resend" | "radar" | "jotform" | "cloudmersive";
 
 export interface ProviderConfig {
   apiKey: string;
@@ -38,6 +38,7 @@ export async function getProviderConfig(
     resend: process.env.RESEND_API_KEY,
     radar: process.env.RADAR_API_KEY,
     jotform: process.env.JOTFORM_API_KEY,
+    cloudmersive: process.env.CLOUDMERSIVE_API_KEY,
   };
 
   const envKey = envMap[provider];

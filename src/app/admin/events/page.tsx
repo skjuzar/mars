@@ -13,6 +13,7 @@ import type {
   EmailTemplate,
   EmailTriggerType,
   EventRecord,
+  EventType,
   RuleSet,
   SeatMasterCollection,
   SeatMasterVersion,
@@ -95,13 +96,26 @@ function utcIsoToPstLocal(iso: string | null): string {
   return `${get("year")}-${get("month")}-${get("day")}T${hr}:${get("minute")}`;
 }
 
+function formatEventType(t: string): string {
+  switch (t) {
+    case "sherullah":
+      return "Sherullah";
+    case "jaman_serving":
+      return "Jaman Serving";
+    case "masjid_cleaning":
+      return "Masjid Cleaning";
+    default:
+      return "Standard";
+  }
+}
+
 export default function AdminEventsPage() {
   const [role, setRole] = useState<UserRole | null>(null);
   const isSuperAdmin = role === "super_admin";
   const [events, setEvents] = useState<EventRecord[]>([]);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
-  const [eventType, setEventType] = useState<"standard" | "sherullah">("standard");
+  const [eventType, setEventType] = useState<EventType>("standard");
   const [defaultLocation, setDefaultLocation] = useState("");
   const [locationCoords, setLocationCoords] = useState<{
     latitude: number;
@@ -185,9 +199,16 @@ export default function AdminEventsPage() {
     const resolvedCoords = coords || { latitude: 37.5485, longitude: -121.9886 };
 
     const activeVersions = seatVersions.filter((v) => v.is_active);
-    const defaultVersionId =
-      slots[0]?.seat_master_version_id ||
-      (activeVersions.length === 1 ? activeVersions[0].id : "");
+    const activeCollections = seatCollections.filter((c) => c.is_active);
+    const defaultCollectionId =
+      slots[0]?.seat_master_collection_id ||
+      (!slots[0]?.seat_master_version_id && activeCollections.length === 1
+        ? activeCollections[0].id
+        : "");
+    const defaultVersionId = defaultCollectionId
+      ? ""
+      : slots[0]?.seat_master_version_id ||
+        (activeVersions.length === 1 ? activeVersions[0].id : "");
     const jaaliRuleSet = ruleSets.find(
       (rs) => rs.is_active && rs.rule_set_name.toLowerCase().includes("jaali")
     );
@@ -217,7 +238,7 @@ export default function AdminEventsPage() {
         attendee_signup_needed: true,
         seat_master_enabled: true,
         seat_master_version_id: defaultVersionId,
-        seat_master_collection_id: "",
+        seat_master_collection_id: defaultCollectionId,
         is_lailat_ul_qadr: isLQ,
         assigned_rule_ids: [],
         assigned_rule_set_ids: !isLQ && jaaliRuleSet ? [jaaliRuleSet.id] : [],
@@ -521,7 +542,11 @@ export default function AdminEventsPage() {
 
   const columns: ColumnDef<EventRecord>[] = [
     { header: "Title", accessorKey: "title" },
-    { header: "Type", accessorKey: "event_type" },
+    {
+      header: "Type",
+      id: "event_type",
+      accessorFn: (r) => formatEventType(r.event_type),
+    },
     {
       header: "Slots",
       accessorFn: (row) => `${row.slots?.length || 0} slot(s)`,
@@ -741,9 +766,9 @@ export default function AdminEventsPage() {
                 Event Type
               </label>
               <select
-                value={isSuperAdmin ? eventType : "sherullah"}
+                value={isSuperAdmin ? eventType : eventType === "standard" ? "sherullah" : eventType}
                 onChange={(e) => {
-                  const val = e.target.value as "standard" | "sherullah";
+                  const val = e.target.value as EventType;
                   setEventType(val);
                   if (val === "sherullah") {
                     setMaxCoHosts(0);
@@ -758,6 +783,8 @@ export default function AdminEventsPage() {
                 <option value="sherullah">
                   Sherullah (Multi Sub-Event + Seat Master)
                 </option>
+                <option value="jaman_serving">Jaman Serving</option>
+                <option value="masjid_cleaning">Masjid Cleaning</option>
               </select>
             </div>
             <div>
@@ -1131,6 +1158,35 @@ export default function AdminEventsPage() {
                         </optgroup>
                       </select>
                     )}
+                    {idx === 0 &&
+                      slots.length > 1 &&
+                      slot.attendee_signup_needed &&
+                      slot.seat_master_enabled &&
+                      (slot.seat_master_collection_id ||
+                        slot.seat_master_version_id) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSlots((prev) =>
+                              prev.map((s) =>
+                                s.is_lailat_ul_qadr
+                                  ? s
+                                  : {
+                                      ...s,
+                                      seat_master_enabled: true,
+                                      seat_master_collection_id:
+                                        slot.seat_master_collection_id,
+                                      seat_master_version_id:
+                                        slot.seat_master_version_id,
+                                    }
+                              )
+                            );
+                          }}
+                          className="px-2 py-1 text-[10px] font-semibold rounded bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100"
+                        >
+                          Apply to All Non-LQ Days
+                        </button>
+                      )}
                     <span className="text-xs text-amber-700 font-medium truncate">
                       {hijriPreview || "Select date for Hijri"}
                     </span>
@@ -1305,7 +1361,7 @@ export default function AdminEventsPage() {
             <div className="grid grid-cols-2 gap-3 text-sm">
               <div>
                 <span className="text-xs text-slate-500 block">Type</span>
-                <span className="font-semibold capitalize">{viewingEvent.event_type}</span>
+                <span className="font-semibold">{formatEventType(viewingEvent.event_type)}</span>
               </div>
               <div>
                 <span className="text-xs text-slate-500 block">Status</span>
@@ -1493,7 +1549,7 @@ export default function AdminEventsPage() {
                   onChange={(e) =>
                     setEditingEvent({
                       ...editingEvent,
-                      event_type: e.target.value as "standard" | "sherullah",
+                      event_type: e.target.value as EventType,
                     })
                   }
                   className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
@@ -1502,6 +1558,8 @@ export default function AdminEventsPage() {
                     <option value="standard">Standard Event</option>
                   )}
                   <option value="sherullah">Sherullah</option>
+                  <option value="jaman_serving">Jaman Serving</option>
+                  <option value="masjid_cleaning">Masjid Cleaning</option>
                 </select>
               </div>
             </div>
@@ -1655,6 +1713,14 @@ export default function AdminEventsPage() {
                     </div>
                   )}
                 </div>
+                <p className="text-[11px] text-emerald-900/80">
+                  <strong>Quota Formula:</strong> Each Jaali-eligible member&apos;s
+                  quota is calculated proportionally from their{" "}
+                  <strong>actual confirmed non-Lailat-ul-Qadr sign-up days</strong>{" "}
+                  (<code>floor(Fair Share Rate &times; Signed-Up Days)</code>,
+                  min 1 day when seats allow). Weekenders who add extra weekdays
+                  and Layali Fadhela signers receive proportionally higher quota.
+                </p>
                 {sherullahActionMsg && (
                   <div
                     className={`text-xs px-2.5 py-1.5 rounded-lg border ${
@@ -2023,6 +2089,36 @@ export default function AdminEventsPage() {
                             </optgroup>
                           </select>
                         )}
+                        {idx === 0 &&
+                          editingEvent.editSlots.length > 1 &&
+                          slot.attendee_signup_needed &&
+                          slot.seat_master_enabled &&
+                          (slot.seat_master_collection_id ||
+                            slot.seat_master_version_id) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingEvent({
+                                  ...editingEvent,
+                                  editSlots: editingEvent.editSlots.map((s) =>
+                                    s.is_lailat_ul_qadr
+                                      ? s
+                                      : {
+                                          ...s,
+                                          seat_master_enabled: true,
+                                          seat_master_collection_id:
+                                            slot.seat_master_collection_id,
+                                          seat_master_version_id:
+                                            slot.seat_master_version_id,
+                                        }
+                                  ),
+                                });
+                              }}
+                              className="px-2 py-1 text-[10px] font-semibold rounded bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100"
+                            >
+                              Apply to All Non-LQ Days
+                            </button>
+                          )}
                         {editingEvent.event_type === "sherullah" && (
                           <label className="flex items-center gap-1.5 text-[11px] text-purple-800 font-semibold cursor-pointer">
                             <input

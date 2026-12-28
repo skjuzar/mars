@@ -1,5 +1,6 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { resolveVersionIdsForSlots } from "@/lib/seat-master";
+import { calculateAgeFromYob } from "@/lib/validation";
 import type { MemberProfile } from "@/types/database";
 
 export interface SherullahConfigSettings {
@@ -115,6 +116,12 @@ export async function evaluateJaaliEligibility(params: {
     return found ? found.is_active : true;
   };
 
+  const getAge = (m: MemberProfile) =>
+    typeof m.age === "number" && Number.isFinite(m.age)
+      ? m.age
+      : calculateAgeFromYob(m.yob);
+  const memberAge = getAge(member);
+
   const reasons: string[] = [];
 
   // Seq 10: Jaali Eligibility by Profile Parameters
@@ -131,7 +138,7 @@ export async function evaluateJaaliEligibility(params: {
     if (chairNeeded) {
       reasons.push("Profile Parameters: Chair Needed = Y");
     }
-    if ((member.age ?? 99) <= profileMaxExcludedAge) {
+    if (memberAge <= profileMaxExcludedAge) {
       reasons.push(`Profile Parameters: Member Age <= ${profileMaxExcludedAge}`);
     }
   }
@@ -139,20 +146,21 @@ export async function evaluateJaaliEligibility(params: {
   // Seq 20: Jaali Eligibility by Age (HOF ID guardian rule)
   if (isRuleActive("jaali_eligibility_by_age")) {
     const hasYoungChild = familyInHof.some(
-      (m) => (m.age ?? 99) <= childMaxAge
+      (m) => getAge(m) <= childMaxAge
     );
     if (hasYoungChild) {
-      const adultsInRange = familyInHof.filter(
-        (m) => (m.age ?? 0) >= adultMinAge && (m.age ?? 0) <= adultMaxAge
-      );
+      const adultsInRange = familyInHof.filter((m) => {
+        const a = getAge(m);
+        return a >= adultMinAge && a <= adultMaxAge;
+      });
       const maxAdult =
         adultsInRange.length > 0
           ? adultsInRange.reduce((best, cur) =>
-              (cur.age ?? 0) > (best.age ?? 0) ? cur : best
+              getAge(cur) > getAge(best) ? cur : best
             )
           : null;
 
-      if ((member.age ?? 99) <= 13) {
+      if (memberAge <= 13) {
         reasons.push("Jaali by Age: Member <= 13 in HOF with young child");
       } else if (maxAdult && member.its_number === maxAdult.its_number) {
         reasons.push(
@@ -186,12 +194,16 @@ export function isWeekendDateStr(dateStr: string): boolean {
 
 export interface SherullahQuotaSummary {
   eventId: string;
+  rawJaaliSeatsPerDay: number;
+  reservedJaaliPerDay: number;
   jaaliSeatsPerDay: number;
   nonLqDays: number;
   weekendDays: number;
   totalSeatDays: number;
   eligibleDailyMembers: number;
   eligibleWeekendMembers: number;
+  eligibleOtherMembers: number;
+  eligibleRequestingMembers: number;
   weightedDemand: number;
   fairShareRate: number;
   dailyQuota: number;
@@ -200,6 +212,7 @@ export interface SherullahQuotaSummary {
   bufferSeatDays: number;
   totalRegistered: number;
   ineligibleCount: number;
+  memberQuotas: Record<string, { signedUpDays: number; quota: number }>;
 }
 
 export async function computeSherullahQuota(
@@ -220,11 +233,34 @@ export async function computeSherullahQuota(
     getSherullahSettings(admin),
   ]);
 
+  const signups: Array<{ its_number: string; slot_id: string }> = [];
+  for (let from = 0; ; from += 1000) {
+    const { data: page } = await admin
+      .from("event_signups")
+      .select("its_number, slot_id")
+      .eq("event_id", eventId)
+      .eq("status", "confirmed")
+      .range(from, from + 999);
+    if (!page || page.length === 0) break;
+    signups.push(...page);
+    if (page.length < 1000) break;
+  }
+
   const nonLqSlots = (slots || []).filter((s) => !s.is_lailat_ul_qadr);
+  const nonLqSlotIds = new Set(nonLqSlots.map((s) => s.id));
   const nonLqDays = nonLqSlots.length;
   const weekendDays = nonLqSlots.filter((s) =>
     isWeekendDateStr(s.event_date)
   ).length;
+
+  const signedUpNonLqByIts = new Map<string, Set<string>>();
+  for (const su of signups || []) {
+    if (!nonLqSlotIds.has(su.slot_id)) continue;
+    if (!signedUpNonLqByIts.has(su.its_number)) {
+      signedUpNonLqByIts.set(su.its_number, new Set());
+    }
+    signedUpNonLqByIts.get(su.its_number)!.add(su.slot_id);
+  }
 
   // Determine Jaali seats from assigned Seat Master collection / version (or legacy event_id)
   const slotVersionsMap = await resolveVersionIdsForSlots(admin, nonLqSlots);
@@ -266,33 +302,74 @@ export async function computeSherullahQuota(
   const eligibleWeekendMembers = requesting.filter(
     (r) => !r.daily && r.weekend_only
   ).length;
+  const eligibleOtherMembers = requesting.filter(
+    (r) => !r.daily && !r.weekend_only
+  ).length;
+
+  const memberDaysList = requesting.map((r) => {
+    const actualDays = signedUpNonLqByIts.get(r.its_number)?.size ?? 0;
+    const fallbackDays = r.daily ? nonLqDays : r.weekend_only ? weekendDays : 0;
+    return {
+      its_number: r.its_number,
+      signedUpDays: actualDays > 0 ? actualDays : fallbackDays,
+    };
+  });
 
   const totalSeatDays = jaaliSeatsPerDay * nonLqDays;
-  const weightedDemand =
-    eligibleDailyMembers * nonLqDays + eligibleWeekendMembers * weekendDays;
+  const weightedDemand = memberDaysList.reduce(
+    (sum, m) => sum + m.signedUpDays,
+    0
+  );
 
   const fairShareRate =
     weightedDemand > 0 ? Math.min(1, totalSeatDays / weightedDemand) : 0;
 
+  const memberQuotas: Record<string, { signedUpDays: number; quota: number }> =
+    {};
+  let allocatedSeatDays = 0;
+
+  for (const m of memberDaysList) {
+    const quota =
+      m.signedUpDays > 0 && totalSeatDays > 0
+        ? Math.min(
+            m.signedUpDays,
+            Math.max(1, Math.floor(fairShareRate * m.signedUpDays))
+          )
+        : 0;
+    memberQuotas[m.its_number] = {
+      signedUpDays: m.signedUpDays,
+      quota,
+    };
+    allocatedSeatDays += quota;
+  }
+
+  // Reference quotas for Daily and Weekend-only patterns
   const dailyQuota =
-    eligibleDailyMembers > 0 ? Math.floor(fairShareRate * nonLqDays) : 0;
+    eligibleDailyMembers > 0 && totalSeatDays > 0
+      ? Math.min(nonLqDays, Math.max(1, Math.floor(fairShareRate * nonLqDays)))
+      : 0;
   const weekendQuota =
-    eligibleWeekendMembers > 0 && weekendDays > 0
-      ? Math.min(weekendDays, Math.max(1, Math.floor(fairShareRate * weekendDays)))
+    eligibleWeekendMembers > 0 && weekendDays > 0 && totalSeatDays > 0
+      ? Math.min(
+          weekendDays,
+          Math.max(1, Math.floor(fairShareRate * weekendDays))
+        )
       : 0;
 
-  const allocatedSeatDays =
-    eligibleDailyMembers * dailyQuota + eligibleWeekendMembers * weekendQuota;
   const bufferSeatDays = Math.max(0, totalSeatDays - allocatedSeatDays);
 
   return {
     eventId,
+    rawJaaliSeatsPerDay,
+    reservedJaaliPerDay: shConfig.reservedJaaliPerDay,
     jaaliSeatsPerDay,
     nonLqDays,
     weekendDays,
     totalSeatDays,
     eligibleDailyMembers,
     eligibleWeekendMembers,
+    eligibleOtherMembers,
+    eligibleRequestingMembers: requesting.length,
     weightedDemand,
     fairShareRate,
     dailyQuota,
@@ -301,5 +378,6 @@ export async function computeSherullahQuota(
     bufferSeatDays,
     totalRegistered,
     ineligibleCount,
+    memberQuotas,
   };
 }

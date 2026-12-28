@@ -35,9 +35,29 @@ export async function GET(request: NextRequest) {
   const eventId = request.nextUrl.searchParams.get("eventId");
   const slotId = request.nextUrl.searchParams.get("slotId");
   const itsNumber = request.nextUrl.searchParams.get("itsNumber");
+  const occupiedOnly = request.nextUrl.searchParams.get("occupiedOnly") === "true";
   const adminMode =
     request.nextUrl.searchParams.get("admin") === "true" &&
     ctx.role === "super_admin";
+
+  if (occupiedOnly && slotId) {
+    const admin = createAdminClient();
+    const { data: signups } = await admin
+      .from("event_signups")
+      .select("seat_id")
+      .eq("slot_id", slotId)
+      .eq("status", "confirmed")
+      .not("seat_id", "is", null);
+
+    const occupiedSeatIds = (signups || [])
+      .map((s) => s.seat_id)
+      .filter((id): id is string => Boolean(id));
+
+    return NextResponse.json(
+      { occupiedSeatIds },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  }
 
   if (!versionIdParam && !eventId && !slotId) {
     return NextResponse.json(
@@ -498,6 +518,147 @@ export async function POST(request: NextRequest) {
   return NextResponse.json({ zone });
 }
 
+export async function PATCH(request: NextRequest) {
+  const ctx = await getAuthenticatedContext();
+  if (!ctx || ctx.role !== "super_admin") {
+    return NextResponse.json(
+      { error: "Only Super Admin can manage Seat Master." },
+      { status: 403 }
+    );
+  }
+
+  const body = await request.json();
+  const zoneId = body.zone_id ? String(body.zone_id) : "";
+  if (!zoneId) {
+    return NextResponse.json({ error: "Missing zone_id" }, { status: 400 });
+  }
+
+  const admin = createAdminClient();
+  const { data: existingZone, error: fetchErr } = await admin
+    .from("seat_zones")
+    .select("*, seats(id, grid_x, grid_y)")
+    .eq("id", zoneId)
+    .single();
+
+  if (fetchErr || !existingZone) {
+    return NextResponse.json(
+      { error: fetchErr?.message || "Section not found" },
+      { status: 404 }
+    );
+  }
+
+  const newRows = Math.min(
+    40,
+    Math.max(1, Number(body.layout_rows ?? existingZone.layout_rows ?? 5))
+  );
+  const newCols = Math.min(
+    40,
+    Math.max(1, Number(body.layout_cols ?? existingZone.layout_cols ?? 10))
+  );
+  const existingSeats = (existingZone.seats || []) as Array<{
+    id: string;
+    grid_x: number;
+    grid_y: number;
+  }>;
+
+  const seatsToRemove = existingSeats.filter(
+    (s) => s.grid_y > newRows || s.grid_x > newCols
+  );
+
+  if (seatsToRemove.length > 0) {
+    const removeIds = seatsToRemove.map((s) => s.id);
+    const { data: booked } = await admin
+      .from("event_signups")
+      .select("id")
+      .in("seat_id", removeIds)
+      .limit(1);
+
+    if (booked && booked.length > 0) {
+      return NextResponse.json(
+        {
+          error:
+            "Cannot shrink rows/columns: one or more seats being removed are already assigned to event sign-ups.",
+        },
+        { status: 409 }
+      );
+    }
+
+    const { error: delSeatsErr } = await admin
+      .from("seats")
+      .delete()
+      .in("id", removeIds);
+    if (delSeatsErr) {
+      return NextResponse.json({ error: delSeatsErr.message }, { status: 400 });
+    }
+  }
+
+  const existingCoordSet = new Set(
+    existingSeats.map((s) => `${s.grid_x}:${s.grid_y}`)
+  );
+  const startRowNum = Math.max(1, Number(existingZone.start_row || 1));
+  const prefix = existingZone.seat_prefix
+    ? String(existingZone.seat_prefix).trim()
+    : "";
+  const seatsToInsert = [];
+
+  for (let r = 0; r < newRows; r++) {
+    const rowNum = startRowNum + r;
+    const rowLabel = String(rowNum);
+    for (let c = 1; c <= newCols; c++) {
+      if (!existingCoordSet.has(`${c}:${r + 1}`)) {
+        seatsToInsert.push({
+          zone_id: zoneId,
+          row_label: rowLabel,
+          seat_number: `${prefix}${rowLabel}-${c}`,
+          grid_x: c,
+          grid_y: r + 1,
+          seat_type: "general",
+        });
+      }
+    }
+  }
+
+  if (seatsToInsert.length > 0) {
+    const { error: insErr } = await admin.from("seats").insert(seatsToInsert);
+    if (insErr) {
+      return NextResponse.json({ error: insErr.message }, { status: 400 });
+    }
+  }
+
+  const updatePayload: Record<string, unknown> = {
+    layout_rows: newRows,
+    layout_cols: newCols,
+  };
+  if (body.zone_name !== undefined && String(body.zone_name).trim()) {
+    updatePayload.zone_name = String(body.zone_name).trim();
+  }
+  if (body.floor_name !== undefined) {
+    updatePayload.floor_name = String(body.floor_name).trim() || "Floor 1";
+  }
+  if (body.row_band !== undefined) {
+    updatePayload.row_band = Math.max(1, Number(body.row_band || 1));
+  }
+  if (
+    body.position !== undefined &&
+    ["left", "middle", "right", "full"].includes(body.position)
+  ) {
+    updatePayload.position = body.position;
+  }
+
+  const { data: updatedZone, error: updErr } = await admin
+    .from("seat_zones")
+    .update(updatePayload)
+    .eq("id", zoneId)
+    .select()
+    .single();
+
+  if (updErr) {
+    return NextResponse.json({ error: updErr.message }, { status: 400 });
+  }
+
+  return NextResponse.json({ zone: updatedZone });
+}
+
 export async function DELETE(request: NextRequest) {
   const ctx = await getAuthenticatedContext();
   if (!ctx || ctx.role !== "super_admin") {
@@ -511,6 +672,29 @@ export async function DELETE(request: NextRequest) {
   if (!zoneId) return NextResponse.json({ error: "Missing zoneId" }, { status: 400 });
 
   const admin = createAdminClient();
+  const { data: zoneSeats } = await admin
+    .from("seats")
+    .select("id")
+    .eq("zone_id", zoneId);
+
+  const seatIds = (zoneSeats || []).map((s) => s.id);
+  if (seatIds.length > 0) {
+    const { data: booked } = await admin
+      .from("event_signups")
+      .select("id")
+      .in("seat_id", seatIds)
+      .limit(1);
+    if (booked && booked.length > 0) {
+      return NextResponse.json(
+        {
+          error:
+            "Cannot delete section: seats in this section are already assigned to event sign-ups.",
+        },
+        { status: 409 }
+      );
+    }
+  }
+
   const { error } = await admin.from("seat_zones").delete().eq("id", zoneId);
   if (error) return NextResponse.json({ error: error.message }, { status: 400 });
   return NextResponse.json({ success: true });

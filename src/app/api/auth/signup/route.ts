@@ -6,8 +6,8 @@ import {
   resolveEmailTemplate,
   templateTextToHtml,
 } from "@/lib/email-templates";
-import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
-import { emailSchema } from "@/lib/validation";
+import { checkRateLimitDistributed, getClientIp } from "@/lib/rate-limit";
+import { emailSchema, normalizePhone, phoneSchema } from "@/lib/validation";
 
 const GENERIC_SIGNUP_ERROR =
   "Unable to complete sign-up with the provided details. Please verify your information or contact an Admin.";
@@ -22,8 +22,8 @@ const GENERIC_SIGNUP_ERROR =
 export async function POST(request: NextRequest) {
   try {
     const ip = getClientIp(request.headers);
-    const rl = checkRateLimit(`signup:${ip}`, 10, 15 * 60_000);
-    if (!rl.allowed) {
+    const ipRl = await checkRateLimitDistributed(`signup-ip:${ip}`, 100, 15 * 60_000);
+    if (!ipRl.allowed) {
       return NextResponse.json(
         { error: "Too many sign-up attempts. Please try again later." },
         { status: 429 }
@@ -40,6 +40,13 @@ export async function POST(request: NextRequest) {
     }
 
     const email = parsedEmail.data;
+    const rl = await checkRateLimitDistributed(`signup:${ip}:${email}`, 10, 15 * 60_000);
+    if (!rl.allowed) {
+      return NextResponse.json(
+        { error: "Too many sign-up attempts for this email. Please try again later." },
+        { status: 429 }
+      );
+    }
     const password = String(body.password || "");
     const itsNumber = body.itsNumber ? String(body.itsNumber).trim() : null;
 
@@ -86,7 +93,9 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: GENERIC_SIGNUP_ERROR }, { status: 400 });
       }
 
-      const origin = request.nextUrl.origin;
+      const origin =
+        process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "") ||
+        request.nextUrl.origin;
       const { data: linkData, error: linkErr } = await admin.auth.admin.generateLink({
         type: "signup",
         email,
@@ -127,9 +136,16 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // Path 2: Email NOT in member_contacts -> require valid unclaimed ITS Number & queue for Super Admin approval
+    // Path 2: Email NOT in member_contacts
     if (!itsNumber) {
-      return NextResponse.json({ error: GENERIC_SIGNUP_ERROR }, { status: 400 });
+      return NextResponse.json(
+        {
+          code: "GUEST_REGISTRATION_REQUIRED",
+          error:
+            "Your email is not in the directory. Please enter your ITS Number (and Guest details if you are a new Guest) to register.",
+        },
+        { status: 400 }
+      );
     }
 
     const { data: targetMember } = await admin
@@ -138,8 +154,94 @@ export async function POST(request: NextRequest) {
       .eq("its_number", itsNumber)
       .maybeSingle();
 
-    if (!targetMember || targetMember.auth_user_id) {
+    if (targetMember && targetMember.auth_user_id) {
       return NextResponse.json({ error: GENERIC_SIGNUP_ERROR }, { status: 400 });
+    }
+
+    const isNewGuest = !targetMember;
+    let guestPayload: {
+      is_guest: boolean;
+      first_name?: string;
+      middle_name?: string;
+      last_name?: string;
+      hof_id?: string;
+      phone?: string;
+      yob?: number;
+      chair?: boolean;
+    } = { is_guest: false };
+
+    if (isNewGuest) {
+      if (body.isGuest !== true) {
+        return NextResponse.json(
+          {
+            code: "GUEST_REGISTRATION_REQUIRED",
+            error:
+              "Your Email and ITS Number are not in our directory. Please complete the Guest Registration fields below to submit for Super Admin approval.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const firstName = String(body.first_name || "").trim();
+      const middleName = String(body.middle_name || "").trim();
+      const lastName = String(body.last_name || "").trim();
+      const hofId = String(body.hof_id || "").trim();
+      const phoneRaw = String(body.phone || "").trim();
+      const yobNum = Number(body.yob);
+      const chair = Boolean(body.chair);
+
+      if (!firstName || !middleName || !lastName || !hofId) {
+        return NextResponse.json(
+          {
+            error:
+              "First Name, Middle Name, Last Name, ITS Number, and HOF ID are all required for Guest registration.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const parsedPhone = phoneSchema.safeParse(phoneRaw);
+      if (!parsedPhone.success) {
+        return NextResponse.json(
+          { error: parsedPhone.error.errors[0].message },
+          { status: 400 }
+        );
+      }
+
+      if (!Number.isInteger(yobNum) || yobNum < 1900 || yobNum > 2100) {
+        return NextResponse.json(
+          { error: "Please enter a valid Year of Birth (1900–2100)." },
+          { status: 400 }
+        );
+      }
+
+      const { data: existingPending } = await admin
+        .from("pending_signups")
+        .select("id")
+        .eq("status", "pending")
+        .or(`its_number.eq.${itsNumber},email.ilike.${email}`)
+        .limit(1);
+
+      if (existingPending && existingPending.length > 0) {
+        return NextResponse.json(
+          {
+            error:
+              "A registration request for this ITS Number or Email is already pending Super Admin approval.",
+          },
+          { status: 409 }
+        );
+      }
+
+      guestPayload = {
+        is_guest: true,
+        first_name: firstName,
+        middle_name: middleName,
+        last_name: lastName,
+        hof_id: hofId,
+        phone: normalizePhone(phoneRaw),
+        yob: yobNum,
+        chair,
+      };
     }
 
     // Create disabled auth user (banned until Super Admin approves)
@@ -154,18 +256,25 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: GENERIC_SIGNUP_ERROR }, { status: 400 });
     }
 
-    await admin.from("pending_signups").insert({
+    const { error: pendingErr } = await admin.from("pending_signups").insert({
       email,
       its_number: itsNumber,
       auth_user_id: authData.user.id,
       status: "pending",
+      ...guestPayload,
     });
+
+    if (pendingErr) {
+      await admin.auth.admin.deleteUser(authData.user.id);
+      return NextResponse.json({ error: pendingErr.message }, { status: 400 });
+    }
 
     return NextResponse.json({
       success: true,
       pendingApproval: true,
-      message:
-        "Your email is not in the directory yet. Your sign-up request has been sent to the Super Admin for approval before you can sign in.",
+      message: isNewGuest
+        ? "Your Guest registration has been submitted to the Admin for approval before you can sign in."
+        : "Your email is not in the directory yet. Your sign-up request has been sent to the Super Admin for approval before you can sign in.",
     });
   } catch (err) {
     return NextResponse.json(

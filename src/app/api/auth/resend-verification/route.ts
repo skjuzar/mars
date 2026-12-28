@@ -6,7 +6,7 @@ import {
   resolveEmailTemplate,
   templateTextToHtml,
 } from "@/lib/email-templates";
-import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { checkRateLimitDistributed, getClientIp } from "@/lib/rate-limit";
 import { emailSchema } from "@/lib/validation";
 
 const GENERIC_RESEND_MSG =
@@ -15,8 +15,8 @@ const GENERIC_RESEND_MSG =
 export async function POST(request: NextRequest) {
   try {
     const ip = getClientIp(request.headers);
-    const rl = checkRateLimit(`resend:${ip}`, 5, 15 * 60_000);
-    if (!rl.allowed) {
+    const ipRl = await checkRateLimitDistributed(`resend-ip:${ip}`, 60, 15 * 60_000);
+    if (!ipRl.allowed) {
       return NextResponse.json(
         { error: "Too many requests. Please try again later." },
         { status: 429 }
@@ -33,6 +33,13 @@ export async function POST(request: NextRequest) {
     }
 
     const email = parsedEmail.data;
+    const rl = await checkRateLimitDistributed(`resend:${ip}:${email}`, 5, 15 * 60_000);
+    if (!rl.allowed) {
+      return NextResponse.json(
+        { error: "Too many requests for this email. Please try again later." },
+        { status: 429 }
+      );
+    }
     const admin = createAdminClient();
 
     const { data: contacts } = await admin
@@ -67,7 +74,9 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: true, message: GENERIC_RESEND_MSG });
     }
 
-    const origin = request.nextUrl.origin;
+    const origin =
+      process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "") ||
+      request.nextUrl.origin;
     const { data: linkData } = await admin.auth.admin.generateLink({
       type: "magiclink",
       email,

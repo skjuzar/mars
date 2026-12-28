@@ -93,6 +93,7 @@ export default function EventsPage() {
   const [phase1View, setPhase1View] = useState<"questions" | "days">("questions");
   const [daysFilter, setDaysFilter] = useState<"all" | "selected">("all");
   const [signupMemberFilter, setSignupMemberFilter] = useState<string>("all");
+  const [showAllMembersAdmin, setShowAllMembersAdmin] = useState(false);
   const [shBusy, setShBusy] = useState(false);
   const [selectedSeat, setSelectedSeat] = useState<Seat | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -122,8 +123,13 @@ export default function EventsPage() {
   }, []);
 
   const adultFamilyMembers = useMemo(
-    () => (ctx?.familyMembers || []).filter((m) => m.is_adult),
-    [ctx]
+    () =>
+      (ctx?.familyMembers || []).filter((m) =>
+        selectedEvent?.event_type === "sherullah"
+          ? m.is_adult || (m.age ?? 0) >= 7
+          : m.is_adult
+      ),
+    [ctx, selectedEvent?.event_type]
   );
 
   const loadSherullahState = async (eventId: string) => {
@@ -147,6 +153,29 @@ export default function EventsPage() {
     }
   };
 
+  const refreshOccupiedSeats = async (
+    slotId: string,
+    setZonesFn: React.Dispatch<React.SetStateAction<SeatZone[]>>
+  ) => {
+    try {
+      const res = await fetch(`/api/seats?slotId=${slotId}&occupiedOnly=true`);
+      if (!res.ok) return;
+      const d = (await res.json()) as { occupiedSeatIds?: string[] };
+      const occSet = new Set(d.occupiedSeatIds || []);
+      setZonesFn((prev) =>
+        prev.map((z) => ({
+          ...z,
+          seats: (z.seats || []).map((s) => ({
+            ...s,
+            is_occupied: occSet.has(s.id),
+          })),
+        }))
+      );
+    } catch {
+      // ignore transient poll errors
+    }
+  };
+
   useEffect(() => {
     if (
       !modalOpen ||
@@ -166,6 +195,12 @@ export default function EventsPage() {
       .then((r) => r.json())
       .then((d) => setPhase2Zones(d.zones || []))
       .catch(() => {});
+
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refreshOccupiedSeats(phase2SlotId, setPhase2Zones);
+    }, 10_000);
+    return () => window.clearInterval(timer);
   }, [modalOpen, selectedEvent, phase2SlotId, selectedIts]);
 
   const openSignUpModal = (ev: EventRecord, initialIts?: string) => {
@@ -301,12 +336,19 @@ export default function EventsPage() {
       setZones([]);
       return;
     }
+    const slotId = selectedSlotIds[0];
     fetch(
-      `/api/seats?eventId=${selectedEvent.id}&slotId=${selectedSlotIds[0]}&itsNumber=${selectedIts}`
+      `/api/seats?eventId=${selectedEvent.id}&slotId=${slotId}&itsNumber=${selectedIts}`
     )
       .then((r) => r.json())
       .then((d) => setZones(d.zones || []))
       .catch(() => {});
+
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refreshOccupiedSeats(slotId, setZones);
+    }, 10_000);
+    return () => window.clearInterval(timer);
   }, [modalOpen, selectedEvent, selectedSlotIds, selectedIts]);
 
   useEffect(() => {
@@ -396,6 +438,11 @@ export default function EventsPage() {
         });
         setSubmitting(false);
         return;
+      }
+      if (res.status === 409 && data.code === "SEAT_TAKEN") {
+        setSelectedSeat(null);
+        const targetSlot = data.slot_id || selectedSlotIds[0];
+        if (targetSlot) void refreshOccupiedSeats(targetSlot, setZones);
       }
       if (!res.ok) throw new Error(data.error || "Sign-up failed");
       setFeedback({
@@ -573,6 +620,10 @@ export default function EventsPage() {
       });
       const data = await res.json();
       if (!res.ok) {
+        if (res.status === 409) {
+          setPhase2SelectedSeat(null);
+          void refreshOccupiedSeats(slotId, setPhase2Zones);
+        }
         setFeedback({ type: "error", text: data.error || "Could not allocate Jaali seat." });
       } else {
         setFeedback({
@@ -721,8 +772,12 @@ export default function EventsPage() {
       return lbl || "99:99";
     };
 
+    const isStaff = ctx?.role === "admin" || ctx?.role === "super_admin";
     const filtered = signups.filter((s) => {
       if (selectedEvent && s.event_id !== selectedEvent.id) return false;
+      if (!(isStaff && showAllMembersAdmin) && !familyItsSet.has(s.its_number)) {
+        return false;
+      }
       if (signupMemberFilter !== "all" && s.its_number !== signupMemberFilter) {
         return false;
       }
@@ -738,7 +793,7 @@ export default function EventsPage() {
       if (dateCmp !== 0) return dateCmp;
       return toTime24(a.slot).localeCompare(toTime24(b.slot));
     });
-  }, [signups, selectedEvent, signupMemberFilter]);
+  }, [signups, selectedEvent, signupMemberFilter, familyItsSet, showAllMembersAdmin, ctx?.role]);
 
   const eventSupportsRole = (ev?: EventRecord) =>
     Boolean(
@@ -1025,8 +1080,11 @@ export default function EventsPage() {
 
         {/* Host Attendees View (visible when user's family is Host for any slot) */}
         {(() => {
-          const hostedSignups = visibleSignups.filter(
-            (s) => s.signup_role === "host" && familyItsSet.has(s.its_number)
+          const hostedSignups = signups.filter(
+            (s) =>
+              (!selectedEvent || s.event_id === selectedEvent.id) &&
+              s.signup_role === "host" &&
+              familyItsSet.has(s.its_number)
           );
           if (hostedSignups.length === 0) return null;
           return (
@@ -1035,7 +1093,7 @@ export default function EventsPage() {
                 Members Attending Your Hosted Day &amp; Time
               </h2>
               {hostedSignups.map((hostSignup) => {
-                const slotAttendees = visibleSignups.filter(
+                const slotAttendees = signups.filter(
                   (s) =>
                     s.slot_id === hostSignup.slot_id && s.signup_role !== "host"
                 );
@@ -1086,35 +1144,55 @@ export default function EventsPage() {
                 {selectedEvent ? `— ${selectedEvent.title}` : "(All Events)"}
               </h2>
             </div>
-            {(ctx?.familyMembers || []).length > 1 && (
-              <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(ctx?.role === "admin" || ctx?.role === "super_admin") && (
                 <button
                   type="button"
-                  onClick={() => setSignupMemberFilter("all")}
+                  onClick={() => {
+                    setShowAllMembersAdmin((prev) => !prev);
+                    setSignupMemberFilter("all");
+                  }}
                   className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
-                    signupMemberFilter === "all"
-                      ? "bg-emerald-700 text-white border-emerald-700"
-                      : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                    showAllMembersAdmin
+                      ? "bg-amber-600 text-white border-amber-700"
+                      : "bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100"
                   }`}
                 >
-                  All Family ({(ctx?.familyMembers || []).length})
+                  {showAllMembersAdmin
+                    ? "Showing All Members (Admin)"
+                    : "Show All Members (Admin)"}
                 </button>
-                {(ctx?.familyMembers || []).map((m) => (
+              )}
+              {(ctx?.familyMembers || []).length > 1 && !showAllMembersAdmin && (
+                <>
                   <button
-                    key={m.its_number}
                     type="button"
-                    onClick={() => setSignupMemberFilter(m.its_number)}
+                    onClick={() => setSignupMemberFilter("all")}
                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
-                      signupMemberFilter === m.its_number
+                      signupMemberFilter === "all"
                         ? "bg-emerald-700 text-white border-emerald-700"
                         : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
                     }`}
                   >
-                    {m.first_name} ({m.its_number})
+                    All Family ({(ctx?.familyMembers || []).length})
                   </button>
-                ))}
-              </div>
-            )}
+                  {(ctx?.familyMembers || []).map((m) => (
+                    <button
+                      key={m.its_number}
+                      type="button"
+                      onClick={() => setSignupMemberFilter(m.its_number)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                        signupMemberFilter === m.its_number
+                          ? "bg-emerald-700 text-white border-emerald-700"
+                          : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                      }`}
+                    >
+                      {m.first_name} ({m.its_number})
+                    </button>
+                  ))}
+                </>
+              )}
+            </div>
           </div>
           <DataTable
             columns={signupColumns}
@@ -1127,7 +1205,15 @@ export default function EventsPage() {
       {/* Sign-Up Modal */}
       {modalOpen && selectedEvent && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl shadow-xl max-w-3xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-5">
+          <div
+            className={`bg-white rounded-2xl shadow-xl w-full max-h-[92vh] overflow-y-auto p-6 space-y-5 transition-all ${
+              selectedEvent.event_type === "sherullah" &&
+              selectedEvent.sherullah_phase === "phase_2" &&
+              sherullahModalTab === "jaali"
+                ? "max-w-[96vw]"
+                : "max-w-3xl"
+            }`}
+          >
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <div>
                 <h2 className="text-lg font-bold text-slate-900">
@@ -1231,7 +1317,13 @@ export default function EventsPage() {
                           </div>
                         ) : (
                           <span className="text-[11px] text-slate-400">
-                            {m.is_adult ? "Not signed up" : "Under 14"}
+                            {m.is_adult ||
+                            (selectedEvent.event_type === "sherullah" &&
+                              (m.age ?? 0) >= 7)
+                              ? "Not signed up"
+                              : selectedEvent.event_type === "sherullah"
+                              ? "Under 7"
+                              : "Under 14"}
                           </span>
                         )}
                       </div>
@@ -1634,7 +1726,13 @@ export default function EventsPage() {
                         Boolean(s.seat_id)
                     );
                     const used = memberNonLqSignups.length;
-                    const nonLqSlots = sherullahSlots.filter((s) => !s.is_lailat_ul_qadr);
+                    const nonLqSlots = sherullahSlots
+                      .filter((s) => !s.is_lailat_ul_qadr)
+                      .sort(
+                        (a, b) =>
+                          (a.event_date || "").localeCompare(b.event_date || "") ||
+                          (a.start_time || "").localeCompare(b.start_time || "")
+                      );
                     const activeSlot =
                       nonLqSlots.find((s) => s.id === phase2SlotId) || nonLqSlots[0];
                     const activeSignup = activeSlot
@@ -1695,9 +1793,9 @@ export default function EventsPage() {
                             Phase 2 Jaali allocation is not available for this member.
                           </div>
                         ) : (
-                          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-                            {/* Left Panel: Non-LQ Dates */}
-                            <div className="lg:col-span-5 space-y-2 max-h-[420px] overflow-y-auto pr-1">
+                          <div className="flex flex-col lg:flex-row gap-4 items-start">
+                            {/* Left Panel: Independently scrollable Non-LQ Dates (ascending by date) */}
+                            <div className="w-full lg:w-72 shrink-0 max-h-[540px] overflow-y-auto border border-slate-200 rounded-xl p-2 bg-slate-50/70 space-y-2">
                               {nonLqSlots.map((slot) => {
                                 const dual = formatDualDate(slot.event_date);
                                 const su = memberNonLqSignups.find(
@@ -1749,8 +1847,8 @@ export default function EventsPage() {
                               })}
                             </div>
 
-                            {/* Right Panel: Interactive Seat Map for Active Date */}
-                            <div className="lg:col-span-7 space-y-3">
+                            {/* Right Panel: Fixed Seat Map Window */}
+                            <div className="flex-1 min-w-0 w-full space-y-3">
                               {activeSlot && (
                                 <>
                                   {activeSignup ? (

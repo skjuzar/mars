@@ -16,6 +16,11 @@ const DEFAULTS: {
   sherullah_edit_lockout_hours: number;
   lq_child_zone_min_age: number;
   lq_child_zone_max_age: number;
+  lq_infant_max_age: number;
+  session_idle_timeout_minutes: number;
+  import_av_scan_enabled: boolean;
+  import_av_fail_closed: boolean;
+  import_av_block_macros: boolean;
 } = {
   show_news_feed_after_signin: true,
   allow_secondary_contacts: true,
@@ -30,6 +35,11 @@ const DEFAULTS: {
   sherullah_edit_lockout_hours: 4,
   lq_child_zone_min_age: 7,
   lq_child_zone_max_age: 12,
+  lq_infant_max_age: 3,
+  session_idle_timeout_minutes: 30,
+  import_av_scan_enabled: false,
+  import_av_fail_closed: true,
+  import_av_block_macros: true,
 };
 
 const NUMERIC_KEYS = [
@@ -43,6 +53,8 @@ const NUMERIC_KEYS = [
   "sherullah_edit_lockout_hours",
   "lq_child_zone_min_age",
   "lq_child_zone_max_age",
+  "lq_infant_max_age",
+  "session_idle_timeout_minutes",
 ] as const;
 
 export async function GET() {
@@ -100,6 +112,11 @@ export async function POST(request: NextRequest) {
       "sherullah_edit_lockout_hours",
       "lq_child_zone_min_age",
       "lq_child_zone_max_age",
+      "lq_infant_max_age",
+      "session_idle_timeout_minutes",
+      "import_av_scan_enabled",
+      "import_av_fail_closed",
+      "import_av_block_macros",
     ].includes(key)
   ) {
     return NextResponse.json({ error: "Invalid setting_key" }, { status: 400 });

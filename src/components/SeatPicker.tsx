@@ -3,7 +3,8 @@
 import { Armchair, Ban, Crown, Lock, Star, UserCheck } from "lucide-react";
 import type { Seat, SeatType, SeatZone } from "@/types/database";
 
-const SEAT_BUTTON_PX = 42; // width/height per seat cell in px
+const SEAT_BUTTON_W = 60; // width per seat cell in px
+const SEAT_BUTTON_H = 46; // height per seat cell in px
 const SEAT_GAP_PX = 4;
 
 function getSeatStyle(
@@ -161,13 +162,13 @@ export function SeatPicker({
     const localRow = globalRow - startRow + 1;
     const inRange = localRow >= 1 && localRow <= zone.layout_rows;
     const rowWidth =
-      zone.layout_cols * SEAT_BUTTON_PX + (zone.layout_cols - 1) * SEAT_GAP_PX;
+      zone.layout_cols * SEAT_BUTTON_W + (zone.layout_cols - 1) * SEAT_GAP_PX;
 
     if (!inRange) {
       return (
         <div
           key={`${zone.id}-empty-${globalRow}`}
-          style={{ width: `${rowWidth}px`, height: `${SEAT_BUTTON_PX}px` }}
+          style={{ width: `${rowWidth}px`, height: `${SEAT_BUTTON_H}px` }}
           className="shrink-0"
         />
       );
@@ -206,8 +207,8 @@ export function SeatPicker({
               disabled={!adminMode && (meta.isOccupied || meta.isAisle || meta.isBlocked)}
               onClick={() => onSelectSeat(seat)}
               style={{
-                width: `${SEAT_BUTTON_PX}px`,
-                height: `${SEAT_BUTTON_PX}px`,
+                width: `${SEAT_BUTTON_W}px`,
+                height: `${SEAT_BUTTON_H}px`,
               }}
               title={
                 isMySeat
@@ -234,7 +235,7 @@ export function SeatPicker({
                 <Armchair className="w-3 h-3" />
               )}
               {!meta.isAisle && (
-                <span className="leading-none mt-0.5 truncate max-w-[38px]">
+                <span className="leading-tight mt-0.5 text-[10px] font-bold px-0.5 whitespace-nowrap">
                   {seat.seat_number}
                 </span>
               )}
@@ -342,7 +343,7 @@ export function SeatPicker({
                                           .map((s) => s.id)
                                       )
                                     }
-                                    style={{ width: `${SEAT_BUTTON_PX}px` }}
+                                    style={{ width: `${SEAT_BUTTON_W}px` }}
                                     title={`Mark entire Column ${col}`}
                                     className="h-5 rounded bg-slate-100 hover:bg-emerald-100 text-[10px] font-bold text-slate-600 border border-slate-300"
                                   >
@@ -418,7 +419,7 @@ export function SeatPicker({
                                       .map((s) => s.id)
                                   )
                                 }
-                                style={{ width: `${SEAT_BUTTON_PX}px` }}
+                                style={{ width: `${SEAT_BUTTON_W}px` }}
                                 title={`Mark entire Column ${col} in ${sec.zone_name}`}
                                 className="h-5 rounded bg-slate-100 hover:bg-emerald-100 text-[10px] font-bold text-slate-600 border border-slate-300 shrink-0"
                               >

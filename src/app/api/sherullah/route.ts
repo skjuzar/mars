@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedContext } from "@/lib/auth-helper";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { logAuditEvent } from "@/lib/audit";
 import {
   computeSherullahQuota,
   evaluateJaaliEligibility,
@@ -164,7 +165,7 @@ export async function GET(request: NextRequest) {
     regsQuery = regsQuery.in("its_number", familyIts);
   }
 
-  const [{ data: regs }, { data: slots }, { data: signups }, { data: waitlistRaw }, shConfig] =
+  const [{ data: regs }, { data: slots }, { data: waitlistRaw }, shConfig] =
     await Promise.all([
       regsQuery,
       admin
@@ -175,13 +176,6 @@ export async function GET(request: NextRequest) {
         .eq("event_id", eventId)
         .order("event_date", { ascending: true }),
       admin
-        .from("event_signups")
-        .select(
-          "id, slot_id, its_number, seat_id, no_show_hadiya, seat:seats(id, seat_number), member:member_profiles(hof_id, first_name, last_name)"
-        )
-        .eq("event_id", eventId)
-        .eq("status", "confirmed"),
-      admin
         .from("sherullah_jaali_waitlist")
         .select(
           "*, seat:seats(id, seat_number), member:member_profiles(hof_id, first_name, last_name)"
@@ -191,6 +185,21 @@ export async function GET(request: NextRequest) {
         .order("registered_at", { ascending: true }),
       getSherullahSettings(admin),
     ]);
+
+  const signups: Array<Record<string, unknown>> = [];
+  for (let from = 0; ; from += 1000) {
+    const { data: page } = await admin
+      .from("event_signups")
+      .select(
+        "id, slot_id, its_number, seat_id, no_show_hadiya, seat:seats(id, seat_number), member:member_profiles(hof_id, first_name, middle_name, last_name)"
+      )
+      .eq("event_id", eventId)
+      .eq("status", "confirmed")
+      .range(from, from + 999);
+    if (!page || page.length === 0) break;
+    signups.push(...page);
+    if (page.length < 1000) break;
+  }
 
   // Never expose jaali_ineligible_reasons to regular members
   const sanitizedRegs = (regs || []).map((r) =>
@@ -243,6 +252,19 @@ export async function GET(request: NextRequest) {
     };
   });
 
+  const phoneByIts = new Map<string, string>();
+  if (isStaff) {
+    const { data: phoneRows } = await admin
+      .from("member_contacts")
+      .select("its_number, contact_value, is_default")
+      .eq("contact_type", "phone");
+    for (const p of phoneRows || []) {
+      if (!phoneByIts.has(p.its_number) || p.is_default) {
+        phoneByIts.set(p.its_number, p.contact_value);
+      }
+    }
+  }
+
   // Compute waitlist position per slot & privacy-filtered waitlist
   const pendingBySlot = new Map<string, string[]>();
   for (const w of waitlistRaw || []) {
@@ -276,6 +298,7 @@ export async function GET(request: NextRequest) {
           ? {
               member_name: mp ? `${mp.first_name} ${mp.last_name}` : w.its_number,
               hof_id: mp?.hof_id || "—",
+              phone: phoneByIts.get(w.its_number) || null,
             }
           : {}),
       };
@@ -285,7 +308,11 @@ export async function GET(request: NextRequest) {
     signup_id: string;
     its_number: string;
     member_name: string;
+    first_name: string;
+    middle_name: string | null;
+    last_name: string;
     hof_id: string;
+    phone: string | null;
     seat_id: string;
     seat_number: string;
   }> = [];
@@ -295,16 +322,28 @@ export async function GET(request: NextRequest) {
       .filter((su) => su.slot_id === slotIdParam && su.seat_id)
       .map((su) => {
         const mp = (su as unknown as {
-          member?: { hof_id: string; first_name: string; last_name: string };
+          member?: {
+            hof_id: string;
+            first_name: string;
+            middle_name?: string | null;
+            last_name: string;
+          };
         }).member;
         const st = (su as unknown as { seat?: { id: string; seat_number: string } })
           .seat;
+        const its = String(su.its_number);
         return {
-          signup_id: su.id,
-          its_number: su.its_number,
-          member_name: mp ? `${mp.first_name} ${mp.last_name}` : su.its_number,
+          signup_id: String(su.id),
+          its_number: its,
+          member_name: mp
+            ? [mp.first_name, mp.middle_name, mp.last_name].filter(Boolean).join(" ")
+            : its,
+          first_name: mp?.first_name || its,
+          middle_name: mp?.middle_name || null,
+          last_name: mp?.last_name || "",
           hof_id: mp?.hof_id || "—",
-          seat_id: su.seat_id as string,
+          phone: phoneByIts.get(its) || null,
+          seat_id: String(su.seat_id),
           seat_number: st?.seat_number || "—",
         };
       })
@@ -637,6 +676,53 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Attempt atomic Postgres RPC first (burst-safe); fall back if RPC not yet migrated
+    const { data: rpcRows, error: rpcErr } = await admin.rpc(
+      "claim_jaali_seat_atomic",
+      {
+        p_event_id: eventId,
+        p_slot_id: slotId,
+        p_its_number: itsNumber,
+        p_actor_id: ctx.user.id,
+        p_seat_id: requestedSeatId,
+        p_version_ids: slotVersionIds,
+        p_reserved_per_day: shConfig.reservedJaaliPerDay,
+      }
+    );
+
+    if (!rpcErr && Array.isArray(rpcRows) && rpcRows.length > 0) {
+      const r = rpcRows[0] as {
+        ok: boolean;
+        code: string;
+        message: string;
+        signup_id: string | null;
+        assigned_seat_id: string | null;
+      };
+      if (!r.ok) {
+        const status =
+          r.code === "NO_QUOTA"
+            ? 403
+            : r.code === "QUOTA_REACHED"
+            ? 400
+            : 409;
+        return NextResponse.json(
+          { code: r.code, error: r.message },
+          { status }
+        );
+      }
+      const { data: seatRow } = await admin
+        .from("seats")
+        .select("seat_number")
+        .eq("id", r.assigned_seat_id)
+        .maybeSingle();
+      const dual = formatDualDate(slot.event_date);
+      return NextResponse.json({
+        signup: { id: r.signup_id, seat_id: r.assigned_seat_id },
+        seat_number: seatRow?.seat_number || "",
+        date: `${dual.gregorian} (${dual.hijri})`,
+      });
+    }
+
     const nonLqIds = new Set(
       (allSlots || []).filter((s) => !s.is_lailat_ul_qadr).map((s) => s.id)
     );
@@ -708,7 +794,10 @@ export async function POST(request: NextRequest) {
 
     if (!chosenSeat) {
       return NextResponse.json(
-        { error: "Selected seat is no longer available." },
+        {
+          code: "SEAT_TAKEN",
+          error: "This seat was just taken by another member. Please select another seat.",
+        },
         { status: 409 }
       );
     }
@@ -722,8 +811,14 @@ export async function POST(request: NextRequest) {
     });
 
     if (insErr) {
+      const isSeatConflict = insErr.code === "23505";
       return NextResponse.json(
-        { error: "No Seats available for this date" },
+        {
+          code: isSeatConflict ? "SEAT_TAKEN" : "ALLOCATE_FAILED",
+          error: isSeatConflict
+            ? "This seat was just taken by another member. Please select another seat."
+            : "No Seats available for this date",
+        },
         { status: 409 }
       );
     }
@@ -1014,6 +1109,7 @@ export async function POST(request: NextRequest) {
   if (action === "manual_assign_jaali") {
     const slotId = String(body.slot_id || "");
     const itsNumber = String(body.its_number || "").trim();
+    const requestedSeatId = body.seat_id ? String(body.seat_id) : null;
     const [{ data: slot }, { data: ev }] = await Promise.all([
       admin.from("event_days_slots").select("*").eq("id", slotId).single(),
       admin.from("events").select("title").eq("id", eventId).single(),
@@ -1045,10 +1141,16 @@ export async function POST(request: NextRequest) {
       .not("seat_id", "is", null);
 
     const occupied = new Set((slotSignups || []).map((s) => s.seat_id));
-    const freeSeat = jaaliSeats.find((s) => !occupied.has(s.id));
+    const freeSeat = requestedSeatId
+      ? jaaliSeats.find((s) => s.id === requestedSeatId && !occupied.has(s.id))
+      : jaaliSeats.find((s) => !occupied.has(s.id));
     if (!freeSeat) {
       return NextResponse.json(
-        { error: "No Jaali seats remaining for this day." },
+        {
+          error: requestedSeatId
+            ? "Selected seat is not available."
+            : "No Jaali seats remaining for this day.",
+        },
         { status: 409 }
       );
     }
@@ -1231,11 +1333,7 @@ export async function POST(request: NextRequest) {
     for (const r of regs || []) {
       let quota = 0;
       if (r.jaali_eligible && r.jaali_requested) {
-        quota = r.daily
-          ? summary.dailyQuota
-          : r.weekend_only
-          ? summary.weekendQuota
-          : 0;
+        quota = summary.memberQuotas[r.its_number]?.quota ?? 0;
       }
       await admin
         .from("sherullah_member_registrations")
@@ -1288,11 +1386,24 @@ export async function POST(request: NextRequest) {
       .update({ quotas_calculated_at: calculatedAt })
       .eq("id", eventId);
 
+    await logAuditEvent(admin, {
+      actorEmail: ctx.user.email || "unknown",
+      action: "calculate_jaali_quotas",
+      targetType: "event",
+      targetId: eventId,
+      details: {
+        updatedCount,
+        notifiedCount: notifiedEmails.length,
+        fairShareRate: summary.fairShareRate,
+      },
+    });
+
     return NextResponse.json({
       summary,
       updatedCount,
       notifiedCount: notifiedEmails.length,
       quotasCalculatedAt: calculatedAt,
+      message: `Calculated individual quotas for ${summary.eligibleRequestingMembers} eligible members (${(summary.fairShareRate * 100).toFixed(1)}% fair-share rate across ${summary.weightedDemand} signed-up non-LQ member-days; ${summary.allocatedSeatDays} seat-days allocated, ${summary.bufferSeatDays} buffer).`,
     });
   }
 
@@ -1328,6 +1439,14 @@ export async function POST(request: NextRequest) {
         .eq("id", eventId),
     ]);
 
+    await logAuditEvent(admin, {
+      actorEmail: ctx.user.email || "unknown",
+      action: "reset_jaali_quotas",
+      targetType: "event",
+      targetId: eventId,
+      details: { resetCount: (resetRegs || []).length },
+    });
+
     return NextResponse.json({
       success: true,
       resetCount: (resetRegs || []).length,
@@ -1360,7 +1479,7 @@ export async function POST(request: NextRequest) {
 
     const registeredSet = new Set((regs || []).map((r) => r.its_number));
     const unregisteredAdults = (members || [])
-      .filter((m) => calculateAgeFromYob(m.yob) >= 14 && !registeredSet.has(m.its_number))
+      .filter((m) => calculateAgeFromYob(m.yob) >= 7 && !registeredSet.has(m.its_number))
       .map((m) => m.its_number);
 
     const emailByIts = new Map<string, string>();

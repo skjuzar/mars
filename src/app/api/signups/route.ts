@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedContext } from "@/lib/auth-helper";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { formatDualDate } from "@/lib/hijri";
@@ -20,28 +20,35 @@ export async function GET(request: NextRequest) {
   const eventId = request.nextUrl.searchParams.get("eventId");
   const admin = createAdminClient();
 
-  let query = admin
-    .from("event_signups")
-    .select(
-      `
-      *,
-      member:member_profiles(its_number, first_name, last_name, hof_id),
-      slot:event_days_slots(id, sub_event_name, event_date, time_slot_label),
-      seat:seats(id, row_label, seat_number, zone_id)
-      `
-    )
-    .eq("status", "confirmed")
-    .order("created_at", { ascending: false });
+  const allRows: Record<string, unknown>[] = [];
+  for (let from = 0; ; from += 1000) {
+    let query = admin
+      .from("event_signups")
+      .select(
+        `
+        *,
+        member:member_profiles(its_number, first_name, last_name, hof_id),
+        slot:event_days_slots(id, sub_event_name, event_date, time_slot_label, is_lailat_ul_qadr),
+        seat:seats(id, row_label, seat_number, zone_id)
+        `
+      )
+      .eq("status", "confirmed")
+      .order("created_at", { ascending: false })
+      .range(from, from + 999);
 
-  if (eventId) {
-    query = query.eq("event_id", eventId);
+    if (eventId) {
+      query = query.eq("event_id", eventId);
+    }
+
+    const { data, error } = await query;
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (!data || data.length === 0) break;
+    allRows.push(...data);
+    if (data.length < 1000) break;
   }
 
-  const { data, error } = await query;
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-
   const isStaff = ctx.role === "admin" || ctx.role === "super_admin";
-  const signups = (data || []).map((row) =>
+  const signups = allRows.map((row) =>
     !isStaff && row.seat_published === false
       ? { ...row, seat_id: null, seat: null }
       : row
@@ -89,19 +96,28 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  if (targetMember && !targetMember.is_adult) {
-    return NextResponse.json(
-      { error: "Event sign-up is restricted to adult members (age >= 14)." },
-      { status: 400 }
-    );
-  }
-
   const admin = createAdminClient();
   const { data: event } = await admin
     .from("events")
     .select("*")
     .eq("id", eventId)
     .single();
+
+  if (targetMember) {
+    if (event?.event_type === "sherullah") {
+      if ((targetMember.age ?? 0) < 7) {
+        return NextResponse.json(
+          { error: "Sherullah event sign-up requires age >= 7." },
+          { status: 400 }
+        );
+      }
+    } else if (!targetMember.is_adult) {
+      return NextResponse.json(
+        { error: "Event sign-up is restricted to adult members (age >= 14)." },
+        { status: 400 }
+      );
+    }
+  }
 
   const isEffectivelyActive =
     event?.is_active ||
@@ -168,6 +184,225 @@ export async function POST(request: NextRequest) {
   }
 
   const createdSignups = [];
+  const pendingEmails: Array<() => Promise<void>> = [];
+
+  // Burst-safe atomic path for standard & Seat-Master sign-ups (when JotForm Raza is not required)
+  if (!event.requires_raza && slotIds.length > 0) {
+    const { data: targetSlots } = await admin
+      .from("event_days_slots")
+      .select("*")
+      .in("id", slotIds);
+
+    const disallowedSlot = (targetSlots || []).find(
+      (s) => signupRole === "attendee" && s.attendee_signup_needed === false
+    );
+    if (disallowedSlot) {
+      return NextResponse.json(
+        {
+          error:
+            "Attendee sign-up is not enabled for this day/slot. Only Host sign-up is allowed.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const { data: rpcRows, error: rpcErr } = await admin.rpc(
+      "create_event_signups_atomic",
+      {
+        p_event_id: eventId,
+        p_slot_ids: slotIds,
+        p_its_number: itsNumber,
+        p_actor_id: ctx.user.id,
+        p_seat_id: seatId,
+        p_signup_role: signupRole,
+        p_custom_location: event.allow_other_location ? customLocation : null,
+        p_raza_status: "not_required",
+        p_jotform_id: null,
+        p_max_co_hosts: Math.max(0, Number(event.max_co_hosts) || 0),
+      }
+    );
+
+    if (!rpcErr && Array.isArray(rpcRows) && rpcRows.length > 0) {
+      const r = rpcRows[0] as {
+        ok: boolean;
+        code: string;
+        message: string;
+        failed_slot_id: string | null;
+        signup_ids: string[];
+      };
+
+      if (!r.ok) {
+        return NextResponse.json(
+          {
+            code: r.code,
+            slot_id: r.failed_slot_id || slotIds[0],
+            error: r.message,
+          },
+          { status: r.code === "SLOT_NOT_FOUND" ? 404 : 409 }
+        );
+      }
+
+      const { data: insertedRows } = await admin
+        .from("event_signups")
+        .select("*")
+        .in("id", r.signup_ids || []);
+
+      const { data: contacts } = await admin
+        .from("member_contacts")
+        .select("*")
+        .eq("its_number", itsNumber);
+
+      const defaultEmail =
+        contacts?.find((c) => c.contact_type === "email" && c.is_default)
+          ?.contact_value ||
+        contacts?.find((c) => c.contact_type === "email")?.contact_value ||
+        ctx.user.email ||
+        "";
+      const defaultPhone =
+        contacts?.find((c) => c.contact_type === "phone" && c.is_default)
+          ?.contact_value ||
+        contacts?.find((c) => c.contact_type === "phone")?.contact_value ||
+        "";
+      const memberName = targetMember
+        ? `${targetMember.first_name} ${targetMember.last_name}`
+        : itsNumber;
+      const roleLabel =
+        signupRole === "host"
+          ? "Host"
+          : signupRole === "co_host"
+          ? "Co-host"
+          : "Attendee";
+
+      const slotMap = new Map((targetSlots || []).map((s) => [s.id, s]));
+
+      for (const row of insertedRows || []) {
+        const slot = slotMap.get(row.slot_id);
+        if (!slot) continue;
+        const dualDate = formatDualDate(slot.event_date);
+        const locationStr =
+          row.custom_location ||
+          event.default_location ||
+          "Community Masjid / Center";
+        const timeSlotDisplay = `${
+          slot.sub_event_name ? `${slot.sub_event_name} — ` : ""
+        }${slot.time_slot_label}`;
+        const extraDetailsParts: string[] = [];
+        if (seatId) extraDetailsParts.push("- Seat Reserved: Assigned in Seat Master");
+
+        if (defaultEmail) {
+          pendingEmails.push(async () => {
+            const confirmTmpl = await resolveEmailTemplate(
+              eventId,
+              "signup_confirmation"
+            );
+            const confirmVars = {
+              member_name: memberName,
+              its_number: itsNumber,
+              event_title: event.title,
+              role: roleLabel,
+              gregorian_date: dualDate.gregorian,
+              hijri_date: dualDate.hijri,
+              time_slot: timeSlotDisplay,
+              location: locationStr,
+              extra_details: extraDetailsParts.length
+                ? extraDetailsParts.join("\n") + "\n"
+                : "",
+            };
+            await sendTransactionalEmail({
+              toEmail: defaultEmail,
+              toName: memberName,
+              subject: renderTemplateString(
+                confirmTmpl.subject_template,
+                confirmVars
+              ),
+              htmlContent: templateTextToHtml(
+                renderTemplateString(confirmTmpl.body_template, confirmVars)
+              ),
+            });
+          });
+        }
+
+        if (signupRole === "co_host") {
+          const targetSlotId = row.slot_id;
+          pendingEmails.push(async () => {
+            const { data: hostRow } = await admin
+              .from("event_signups")
+              .select("its_number")
+              .eq("slot_id", targetSlotId)
+              .eq("signup_role", "host")
+              .eq("status", "confirmed")
+              .maybeSingle();
+
+            if (hostRow?.its_number) {
+              const [{ data: hostProfile }, { data: hostContacts }] =
+                await Promise.all([
+                  admin
+                    .from("member_profiles")
+                    .select("first_name, last_name")
+                    .eq("its_number", hostRow.its_number)
+                    .single(),
+                  admin
+                    .from("member_contacts")
+                    .select("contact_type, contact_value, is_default")
+                    .eq("its_number", hostRow.its_number),
+                ]);
+
+              const hostEmail =
+                hostContacts?.find(
+                  (c) => c.contact_type === "email" && c.is_default
+                )?.contact_value ||
+                hostContacts?.find((c) => c.contact_type === "email")
+                  ?.contact_value;
+              const hostName = hostProfile
+                ? `${hostProfile.first_name} ${hostProfile.last_name}`
+                : hostRow.its_number;
+
+              if (hostEmail) {
+                const cohostTmpl = await resolveEmailTemplate(
+                  eventId,
+                  "cohost_joined"
+                );
+                const cohostVars = {
+                  host_name: hostName,
+                  event_title: event.title,
+                  gregorian_date: dualDate.gregorian,
+                  hijri_date: dualDate.hijri,
+                  time_slot: timeSlotDisplay,
+                  location: locationStr,
+                  cohost_name: memberName,
+                  cohost_its: itsNumber,
+                  cohost_email: defaultEmail || "—",
+                  cohost_phone: defaultPhone || "—",
+                };
+                await sendTransactionalEmail({
+                  toEmail: hostEmail,
+                  toName: hostName,
+                  cc: defaultEmail
+                    ? [{ email: defaultEmail, name: memberName }]
+                    : undefined,
+                  subject: renderTemplateString(
+                    cohostTmpl.subject_template,
+                    cohostVars
+                  ),
+                  htmlContent: templateTextToHtml(
+                    renderTemplateString(cohostTmpl.body_template, cohostVars)
+                  ),
+                });
+              }
+            }
+          });
+        }
+      }
+
+      if (pendingEmails.length > 0) {
+        after(async () => {
+          await Promise.allSettled(pendingEmails.map((fn) => fn()));
+        });
+      }
+
+      return NextResponse.json({ signups: insertedRows || [] });
+    }
+  }
 
   for (const slotId of slotIds) {
     // 1. Check duplicate active sign-up for this member & slot
@@ -360,6 +595,17 @@ export async function POST(request: NextRequest) {
           { status: 409 }
         );
       }
+      if (insertErr.code === "23505" && seatId) {
+        return NextResponse.json(
+          {
+            code: "SEAT_TAKEN",
+            slot_id: slotId,
+            error:
+              "This seat was just taken by another member. Please select another seat.",
+          },
+          { status: 409 }
+        );
+      }
       return NextResponse.json(
         { error: insertErr.message },
         { status: 409 }
@@ -378,102 +624,113 @@ export async function POST(request: NextRequest) {
     const timeSlotDisplay = `${
       slot.sub_event_name ? `${slot.sub_event_name} — ` : ""
     }${slot.time_slot_label}`;
-    const extraDetailsParts = [];
+    const extraDetailsParts: string[] = [];
     if (seatId) extraDetailsParts.push("- Seat Reserved: Assigned in Seat Master");
     if (event.requires_raza)
       extraDetailsParts.push(`- Raza Status: ${razaStatus}`);
 
     if (defaultEmail) {
-      const confirmTmpl = await resolveEmailTemplate(
-        eventId,
-        "signup_confirmation"
-      );
-      const confirmVars = {
-        member_name: memberName,
-        its_number: itsNumber,
-        event_title: event.title,
-        role: roleLabel,
-        gregorian_date: dualDate.gregorian,
-        hijri_date: dualDate.hijri,
-        time_slot: timeSlotDisplay,
-        location: locationStr,
-        extra_details: extraDetailsParts.length
-          ? extraDetailsParts.join("\n") + "\n"
-          : "",
-      };
-      await sendTransactionalEmail({
-        toEmail: defaultEmail,
-        toName: memberName,
-        subject: renderTemplateString(confirmTmpl.subject_template, confirmVars),
-        htmlContent: templateTextToHtml(
-          renderTemplateString(confirmTmpl.body_template, confirmVars)
-        ),
+      pendingEmails.push(async () => {
+        const confirmTmpl = await resolveEmailTemplate(
+          eventId,
+          "signup_confirmation"
+        );
+        const confirmVars = {
+          member_name: memberName,
+          its_number: itsNumber,
+          event_title: event.title,
+          role: roleLabel,
+          gregorian_date: dualDate.gregorian,
+          hijri_date: dualDate.hijri,
+          time_slot: timeSlotDisplay,
+          location: locationStr,
+          extra_details: extraDetailsParts.length
+            ? extraDetailsParts.join("\n") + "\n"
+            : "",
+        };
+        await sendTransactionalEmail({
+          toEmail: defaultEmail,
+          toName: memberName,
+          subject: renderTemplateString(confirmTmpl.subject_template, confirmVars),
+          htmlContent: templateTextToHtml(
+            renderTemplateString(confirmTmpl.body_template, confirmVars)
+          ),
+        });
       });
     }
 
     // 8. If Co-host joined, notify Host (To: Host, CC: Co-host)
     if (signupRole === "co_host" && existingHost) {
-      const { data: hostSignupRow } = await admin
-        .from("event_signups")
-        .select("its_number")
-        .eq("id", existingHost.id)
-        .single();
+      const hostId = existingHost.id;
+      pendingEmails.push(async () => {
+        const { data: hostSignupRow } = await admin
+          .from("event_signups")
+          .select("its_number")
+          .eq("id", hostId)
+          .single();
 
-      if (hostSignupRow?.its_number) {
-        const [{ data: hostProfile }, { data: hostContacts }] =
-          await Promise.all([
-            admin
-              .from("member_profiles")
-              .select("first_name, last_name")
-              .eq("its_number", hostSignupRow.its_number)
-              .single(),
-            admin
-              .from("member_contacts")
-              .select("contact_type, contact_value, is_default")
-              .eq("its_number", hostSignupRow.its_number),
-          ]);
+        if (hostSignupRow?.its_number) {
+          const [{ data: hostProfile }, { data: hostContacts }] =
+            await Promise.all([
+              admin
+                .from("member_profiles")
+                .select("first_name, last_name")
+                .eq("its_number", hostSignupRow.its_number)
+                .single(),
+              admin
+                .from("member_contacts")
+                .select("contact_type, contact_value, is_default")
+                .eq("its_number", hostSignupRow.its_number),
+            ]);
 
-        const hostEmail =
-          hostContacts?.find(
-            (c) => c.contact_type === "email" && c.is_default
-          )?.contact_value ||
-          hostContacts?.find((c) => c.contact_type === "email")?.contact_value;
+          const hostEmail =
+            hostContacts?.find(
+              (c) => c.contact_type === "email" && c.is_default
+            )?.contact_value ||
+            hostContacts?.find((c) => c.contact_type === "email")?.contact_value;
 
-        const hostName = hostProfile
-          ? `${hostProfile.first_name} ${hostProfile.last_name}`
-          : hostSignupRow.its_number;
+          const hostName = hostProfile
+            ? `${hostProfile.first_name} ${hostProfile.last_name}`
+            : hostSignupRow.its_number;
 
-        if (hostEmail) {
-          const cohostTmpl = await resolveEmailTemplate(eventId, "cohost_joined");
-          const cohostVars = {
-            host_name: hostName,
-            event_title: event.title,
-            gregorian_date: dualDate.gregorian,
-            hijri_date: dualDate.hijri,
-            time_slot: timeSlotDisplay,
-            location: locationStr,
-            cohost_name: memberName,
-            cohost_its: itsNumber,
-            cohost_email: defaultEmail || "—",
-            cohost_phone: defaultPhone || "—",
-          };
-          await sendTransactionalEmail({
-            toEmail: hostEmail,
-            toName: hostName,
-            cc: defaultEmail
-              ? [{ email: defaultEmail, name: memberName }]
-              : undefined,
-            subject: renderTemplateString(
-              cohostTmpl.subject_template,
-              cohostVars
-            ),
-            htmlContent: templateTextToHtml(
-              renderTemplateString(cohostTmpl.body_template, cohostVars)
-            ),
-          });
+          if (hostEmail) {
+            const cohostTmpl = await resolveEmailTemplate(eventId, "cohost_joined");
+            const cohostVars = {
+              host_name: hostName,
+              event_title: event.title,
+              gregorian_date: dualDate.gregorian,
+              hijri_date: dualDate.hijri,
+              time_slot: timeSlotDisplay,
+              location: locationStr,
+              cohost_name: memberName,
+              cohost_its: itsNumber,
+              cohost_email: defaultEmail || "—",
+              cohost_phone: defaultPhone || "—",
+            };
+            await sendTransactionalEmail({
+              toEmail: hostEmail,
+              toName: hostName,
+              cc: defaultEmail
+                ? [{ email: defaultEmail, name: memberName }]
+                : undefined,
+              subject: renderTemplateString(
+                cohostTmpl.subject_template,
+                cohostVars
+              ),
+              htmlContent: templateTextToHtml(
+                renderTemplateString(cohostTmpl.body_template, cohostVars)
+              ),
+            });
+          }
         }
-      }
+      });
     }
+  }
+
+  if (pendingEmails.length > 0) {
+    after(async () => {
+      await Promise.allSettled(pendingEmails.map((fn) => fn()));
+    });
   }
 
   return NextResponse.json({ signups: createdSignups });

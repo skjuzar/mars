@@ -1,4 +1,5 @@
 import { getProviderConfig } from "@/lib/api-keys";
+import { createAdminClient } from "@/lib/supabase/admin";
 
 export interface EmailRecipient {
   email: string;
@@ -16,15 +17,81 @@ export interface SendEmailInput {
 
 export interface SendEmailResult {
   success: boolean;
-  provider: "brevo" | "resend" | "none";
+  provider: "brevo" | "resend" | "queue" | "none";
   error?: string;
+}
+
+export type EmailDeliveryMode = "send" | "queue";
+
+export async function getEmailDeliveryConfig(): Promise<{
+  mode: EmailDeliveryMode;
+  redirectTo: string;
+}> {
+  try {
+    const admin = createAdminClient();
+    const { data } = await admin
+      .from("app_settings")
+      .select("setting_key, setting_value")
+      .in("setting_key", ["email_delivery_mode", "email_queue_redirect_to"]);
+
+    let mode: EmailDeliveryMode = "send";
+    let redirectTo = "";
+    for (const row of data || []) {
+      if (row.setting_key === "email_delivery_mode") {
+        const val = String(row.setting_value || "").toLowerCase();
+        if (val === "queue") mode = "queue";
+      } else if (row.setting_key === "email_queue_redirect_to") {
+        redirectTo = String(row.setting_value || "").trim();
+      }
+    }
+    return { mode, redirectTo };
+  } catch {
+    return { mode: "send", redirectTo: "" };
+  }
 }
 
 /**
  * Sends transactional email using Brevo as primary provider,
  * automatically falling back to Resend if Brevo quota/rate limit is exceeded.
+ * Respects `email_delivery_mode`: when set to "queue", stores emails in `email_queue`
+ * for admin preview instead of sending immediately.
  */
 export async function sendTransactionalEmail(
+  input: SendEmailInput
+): Promise<SendEmailResult> {
+  const { mode } = await getEmailDeliveryConfig();
+  if (mode === "queue") {
+    try {
+      const admin = createAdminClient();
+      const { error } = await admin.from("email_queue").insert({
+        to_email: input.toEmail || null,
+        to_name: input.toName || null,
+        cc: (input.cc || []).filter((r) => r.email),
+        bcc: (input.bcc || []).filter((r) => r.email),
+        subject: input.subject,
+        html_content: input.htmlContent,
+        status: "queued",
+      });
+      if (!error) {
+        return { success: true, provider: "queue" };
+      }
+      return { success: false, provider: "queue", error: error.message };
+    } catch (err) {
+      return {
+        success: false,
+        provider: "queue",
+        error: err instanceof Error ? err.message : "Failed to queue email",
+      };
+    }
+  }
+
+  return sendEmailDirect(input);
+}
+
+/**
+ * Sends an email directly via Brevo / Resend (bypassing the queue check).
+ */
+export async function sendEmailDirect(
   input: SendEmailInput
 ): Promise<SendEmailResult> {
   const brevo = await getProviderConfig("brevo");

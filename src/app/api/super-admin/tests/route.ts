@@ -145,6 +145,16 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  if (process.env.VERCEL === "1") {
+    return NextResponse.json(
+      {
+        error:
+          "Playwright test execution is only available in local/self-hosted environments.",
+      },
+      { status: 501 }
+    );
+  }
+
   const body = await request.json();
   const scenarioId = String(body.scenarioId || "");
   const scenario = SCENARIOS.find((s) => s.id === scenarioId);

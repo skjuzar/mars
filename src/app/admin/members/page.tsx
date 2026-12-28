@@ -15,6 +15,11 @@ import {
 } from "lucide-react";
 import { PortalShell, type FamilyContextState } from "@/components/PortalShell";
 import { DataTable } from "@/components/DataTable";
+import {
+  MAX_IMPORT_FILE_MB,
+  parseExcelFileClient,
+  type ParsedExcelMember,
+} from "@/lib/excel-member-import";
 import type { MemberProfile, UserRole } from "@/types/database";
 
 function getDefaultContact(member: MemberProfile, type: "email" | "phone"): string {
@@ -33,9 +38,15 @@ export default function AdminMembersPage() {
     (MemberProfile & { default_email: string; default_phone: string }) | null
   >(null);
   const [editError, setEditError] = useState<string | null>(null);
+  const [originalHofId, setOriginalHofId] = useState<string>("");
+  const [hofConfirmOpen, setHofConfirmOpen] = useState(false);
   const [viewing, setViewing] = useState<MemberProfile | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
+  const [parsedImportPayload, setParsedImportPayload] = useState<{
+    rows: ParsedExcelMember[];
+    skippedRows: number;
+  } | null>(null);
   const [importBusy, setImportBusy] = useState(false);
   const [importMsg, setImportMsg] = useState<{
     type: "error" | "success";
@@ -54,6 +65,7 @@ export default function AdminMembersPage() {
     missingFromExcel: Array<{ its_number: string; name: string; role: string }>;
   } | null>(null);
   const [purgeOpen, setPurgeOpen] = useState(false);
+  const [avScanEnabled, setAvScanEnabled] = useState(false);
   const [purgeConfirmText, setPurgeConfirmText] = useState("");
   const [purgeBusy, setPurgeBusy] = useState(false);
   const [actionBanner, setActionBanner] = useState<{
@@ -66,7 +78,20 @@ export default function AdminMembersPage() {
       email: string;
       its_number: string;
       created_at: string;
-      member?: { first_name: string; last_name: string; hof_id: string };
+      is_guest?: boolean;
+      first_name?: string | null;
+      middle_name?: string | null;
+      last_name?: string | null;
+      hof_id?: string | null;
+      phone?: string | null;
+      yob?: number | null;
+      chair?: boolean;
+      member?: {
+        first_name: string;
+        middle_name?: string | null;
+        last_name: string;
+        hof_id: string;
+      };
     }>
   >([]);
 
@@ -75,6 +100,30 @@ export default function AdminMembersPage() {
       .then((r) => r.json())
       .then((d) => setMembers(d.members || []))
       .catch(() => {});
+    fetch("/api/settings")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setAvScanEnabled(d.import_av_scan_enabled === true);
+      })
+      .catch(() => {});
+  };
+
+  const scanAndParseImportFile = async (file: File) => {
+    if (avScanEnabled) {
+      const scanFd = new FormData();
+      scanFd.append("file", file);
+      const scanRes = await fetch("/api/admin/members/scan-file", {
+        method: "POST",
+        body: scanFd,
+      });
+      const scanData = await scanRes.json();
+      if (!scanRes.ok || scanData.clean !== true) {
+        throw new Error(
+          scanData.error || "File failed antivirus scan and cannot be parsed."
+        );
+      }
+    }
+    return parseExcelFileClient(file);
   };
 
   const loadPending = () => {
@@ -105,8 +154,7 @@ export default function AdminMembersPage() {
     loadMembers();
   };
 
-  const handleSaveEdit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const performSaveEdit = async () => {
     if (!editing) return;
     setEditError(null);
     const res = await fetch("/api/admin/members", {
@@ -119,8 +167,20 @@ export default function AdminMembersPage() {
       setEditError(d.error || "Failed to update member");
       return;
     }
+    setHofConfirmOpen(false);
     setEditing(null);
     loadMembers();
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editing) return;
+    const newHof = editing.hof_id.trim();
+    if (newHof !== originalHofId.trim()) {
+      setHofConfirmOpen(true);
+      return;
+    }
+    await performSaveEdit();
   };
 
   const columns: ColumnDef<MemberProfile>[] = [
@@ -131,15 +191,17 @@ export default function AdminMembersPage() {
       accessorFn: (r) => `${r.first_name} ${r.last_name}`,
     },
     { header: "Age", accessorKey: "age" },
-    { header: "Org", accessorKey: "org" },
-    { header: "City", accessorKey: "city" },
+    {
+      header: "Email",
+      accessorFn: (r) => getDefaultContact(r, "email") || "—",
+    },
+    {
+      header: "Phone",
+      accessorFn: (r) => getDefaultContact(r, "phone") || "—",
+    },
     {
       header: "Chair",
       accessorFn: (r) => (r.chair ? "Yes" : "No"),
-    },
-    {
-      header: "VIP",
-      accessorFn: (r) => (r.is_vip ? "Yes" : "No"),
     },
     {
       header: "Guest",
@@ -171,6 +233,8 @@ export default function AdminMembersPage() {
                   const em = getDefaultContact(row.original, "email");
                   const ph = getDefaultContact(row.original, "phone");
                   setEditError(null);
+                  setOriginalHofId(row.original.hof_id);
+                  setHofConfirmOpen(false);
                   setEditing({
                     ...row.original,
                     default_email: em === "—" ? "" : em,
@@ -264,17 +328,40 @@ export default function AdminMembersPage() {
                   className="bg-white rounded-lg border border-amber-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
                   <div>
-                    <span className="font-semibold text-slate-900">
-                      {p.member
-                        ? `${p.member.first_name} ${p.member.last_name}`
-                        : `ITS ${p.its_number}`}
-                    </span>{" "}
-                    <span className="text-slate-500">
-                      (ITS: {p.its_number}
-                      {p.member?.hof_id ? ` • HOF: ${p.member.hof_id}` : ""})
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-slate-900">
+                        {p.member
+                          ? [p.member.first_name, p.member.middle_name, p.member.last_name]
+                              .filter(Boolean)
+                              .join(" ")
+                          : p.is_guest
+                          ? [p.first_name, p.middle_name, p.last_name]
+                              .filter(Boolean)
+                              .join(" ")
+                          : `ITS ${p.its_number}`}
+                      </span>
+                      {p.is_guest && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold uppercase">
+                          Guest
+                        </span>
+                      )}
+                      <span className="text-slate-500">
+                        (ITS: {p.its_number}
+                        {p.member?.hof_id || p.hof_id
+                          ? ` • HOF: ${p.member?.hof_id || p.hof_id}`
+                          : ""}
+                        {p.is_guest && p.yob ? ` • YOB: ${p.yob}` : ""}
+                        {p.is_guest ? ` • Chair: ${p.chair ? "Y" : "N"}` : ""})
+                      </span>
+                    </div>
                     <div className="text-slate-600 mt-0.5">
-                      Requested Email: <span className="font-medium">{p.email}</span>
+                      Email: <span className="font-medium">{p.email}</span>
+                      {p.phone ? (
+                        <>
+                          {" "}
+                          &bull; Phone: <span className="font-medium">{p.phone}</span>
+                        </>
+                      ) : null}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
@@ -305,6 +392,86 @@ export default function AdminMembersPage() {
           searchPlaceholder="Search by ITS, HOF ID, name, city..."
         />
       </div>
+
+      {/* HOF ID Validation Confirmation Modal */}
+      {editing && hofConfirmOpen && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/70 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-xl max-w-lg w-full p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <h3 className="font-bold text-slate-900 text-sm">
+                Validate New HOF ID: {editing.hof_id.trim()}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setHofConfirmOpen(false)}
+                className="p-1 rounded hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-700">
+              You are changing <strong>{editing.first_name} {editing.last_name}</strong>&apos;s
+              HOF ID from <strong>{originalHofId}</strong> to{" "}
+              <strong>{editing.hof_id.trim()}</strong>. Existing members with HOF ID{" "}
+              <strong>{editing.hof_id.trim()}</strong>:
+            </p>
+            {(() => {
+              const newHof = editing.hof_id.trim();
+              const matchingMembers = members.filter(
+                (m) => m.hof_id === newHof && m.its_number !== editing.its_number
+              );
+              if (matchingMembers.length === 0) {
+                return (
+                  <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                    No existing members currently have HOF ID <strong>{newHof}</strong>.
+                    Saving will create/assign a new HOF group.
+                  </div>
+                );
+              }
+              return (
+                <div className="max-h-60 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100">
+                  {matchingMembers.map((m) => (
+                    <div
+                      key={m.its_number}
+                      className="px-3 py-2 text-xs flex items-center justify-between gap-2"
+                    >
+                      <div>
+                        <span className="font-semibold text-slate-900">
+                          {[m.first_name, m.middle_name, m.last_name]
+                            .filter(Boolean)
+                            .join(" ")}
+                        </span>
+                        <span className="text-slate-500 ml-2">
+                          ITS: {m.its_number} &bull; YOB: {m.yob}
+                        </span>
+                      </div>
+                      <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-semibold uppercase">
+                        {m.role}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setHofConfirmOpen(false)}
+                className="px-4 py-1.5 rounded-lg border border-slate-300 text-sm"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={performSaveEdit}
+                className="px-4 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold"
+              >
+                Confirm &amp; Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {viewing && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
@@ -449,10 +616,38 @@ export default function AdminMembersPage() {
                 </span>
               </div>
               <div>
-                <span className="block text-xs text-slate-500 mb-1">HOF ID</span>
-                <span className="block px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-700 font-semibold text-xs">
-                  {editing.hof_id}
-                </span>
+                <label className="block text-xs text-slate-600 mb-1">HOF ID</label>
+                <input
+                  type="text"
+                  required
+                  value={editing.hof_id}
+                  onChange={(e) =>
+                    setEditing({ ...editing, hof_id: e.target.value })
+                  }
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-600 mb-1">Title</label>
+                <select
+                  value={editing.title || ""}
+                  onChange={(e) =>
+                    setEditing({
+                      ...editing,
+                      title: e.target.value ? e.target.value : null,
+                    })
+                  }
+                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="">None</option>
+                  <option value="s">s (Shaikh)</option>
+                  <option value="m">m (Mulla)</option>
+                  <option value="bn">bn</option>
+                  {editing.title &&
+                    !["s", "m", "bn"].includes(editing.title) && (
+                      <option value={editing.title}>{editing.title}</option>
+                    )}
+                </select>
               </div>
               <div>
                 <label className="block text-xs text-slate-600 mb-1">YOB</label>
@@ -534,6 +729,16 @@ export default function AdminMembersPage() {
                 />
                 <span>Guest</span>
               </label>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={String(editing.riba || "").trim().toUpperCase() === "Y"}
+                  onChange={(e) =>
+                    setEditing({ ...editing, riba: e.target.checked ? "Y" : null })
+                  }
+                />
+                <span>Riba (Y)</span>
+              </label>
             </div>
 
             <div className="flex justify-end gap-2 pt-2">
@@ -603,6 +808,7 @@ export default function AdminMembersPage() {
                 accept=".xlsx,.xls"
                 onChange={(e) => {
                   setImportFile(e.target.files?.[0] || null);
+                  setParsedImportPayload(null);
                   setDeltaPreview(null);
                   setImportMsg(null);
                 }}
@@ -616,12 +822,17 @@ export default function AdminMembersPage() {
                   setImportBusy(true);
                   setImportMsg(null);
                   try {
-                    const fd = new FormData();
-                    fd.append("file", importFile);
-                    fd.append("mode", "preview");
+                    const { parsed, skippedRows } = await scanAndParseImportFile(importFile);
+                    setParsedImportPayload({ rows: parsed, skippedRows });
                     const res = await fetch("/api/admin/members/import-purge", {
                       method: "POST",
-                      body: fd,
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({
+                        action: "excel_import",
+                        mode: "preview",
+                        rows: parsed,
+                        skippedRows,
+                      }),
                     });
                     const d = await res.json();
                     if (!res.ok) {
@@ -632,6 +843,16 @@ export default function AdminMembersPage() {
                     } else {
                       setDeltaPreview(d.preview);
                     }
+                  } catch (err) {
+                    setParsedImportPayload(null);
+                    setDeltaPreview(null);
+                    setImportMsg({
+                      type: "error",
+                      text:
+                        err instanceof Error
+                          ? err.message
+                          : "Failed to validate or parse Excel file.",
+                    });
                   } finally {
                     setImportBusy(false);
                   }
@@ -639,8 +860,20 @@ export default function AdminMembersPage() {
                 className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
               >
                 <Upload className="w-3.5 h-3.5" />
-                <span>{importBusy ? "Analyzing..." : "Preview Delta Diff"}</span>
+                <span>
+                  {importBusy
+                    ? avScanEnabled
+                      ? "Scanning & Analyzing..."
+                      : "Analyzing..."
+                    : "Preview Delta Diff"}
+                </span>
               </button>
+              <span className="text-[11px] text-slate-500">
+                Max {MAX_IMPORT_FILE_MB} MB &bull; .xlsx / .xls only &bull; Macro-free &bull;{" "}
+                {avScanEnabled
+                  ? "Cloudmersive AV Scan Active"
+                  : "Client-side validated"}
+              </span>
             </div>
 
             {deltaPreview && (
@@ -722,12 +955,20 @@ export default function AdminMembersPage() {
                       if (!importFile) return;
                       setImportBusy(true);
                       try {
-                        const fd = new FormData();
-                        fd.append("file", importFile);
-                        fd.append("mode", "apply");
+                        let payload = parsedImportPayload;
+                        if (!payload) {
+                          const r = await scanAndParseImportFile(importFile);
+                          payload = { rows: r.parsed, skippedRows: r.skippedRows };
+                        }
                         const res = await fetch("/api/admin/members/import-purge", {
                           method: "POST",
-                          body: fd,
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            action: "excel_import",
+                            mode: "apply",
+                            rows: payload.rows,
+                            skippedRows: payload.skippedRows,
+                          }),
                         });
                         const d = await res.json();
                         if (!res.ok) {
@@ -743,6 +984,14 @@ export default function AdminMembersPage() {
                           setImportOpen(false);
                           loadMembers();
                         }
+                      } catch (err) {
+                        setImportMsg({
+                          type: "error",
+                          text:
+                            err instanceof Error
+                              ? err.message
+                              : "Failed to validate or apply Excel import.",
+                        });
                       } finally {
                         setImportBusy(false);
                       }

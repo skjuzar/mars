@@ -6,7 +6,7 @@ import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
 
 export async function GET(request: NextRequest) {
   const ip = getClientIp(request.headers);
-  const rl = checkRateLimit(`geo:${ip}`, 30, 60_000);
+  const rl = checkRateLimit(`geo:${ip}`, 120, 60_000);
   if (!rl.allowed) {
     return NextResponse.json(
       { error: "Too many location requests. Please slow down." },
@@ -43,15 +43,22 @@ export async function GET(request: NextRequest) {
     location.timeZone
   );
 
-  return NextResponse.json({
-    hijri,
-    gregorian: now.toLocaleDateString("en-US", {
-      weekday: "short",
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-    }),
-    location,
-    namaz,
-  });
+  return NextResponse.json(
+    {
+      hijri,
+      gregorian: now.toLocaleDateString("en-US", {
+        weekday: "short",
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+      }),
+      location,
+      namaz,
+    },
+    {
+      headers: {
+        "Cache-Control": "private, max-age=900",
+      },
+    }
+  );
 }

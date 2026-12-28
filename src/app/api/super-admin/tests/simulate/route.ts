@@ -87,7 +87,7 @@ export async function POST(request: NextRequest) {
   }
 
   const adults = shuffle(
-    allMembers.filter((m) => calculateAgeFromYob(m.yob) >= 14)
+    allMembers.filter((m) => calculateAgeFromYob(m.yob) >= 7)
   );
   const total = adults.length;
   if (total === 0) {

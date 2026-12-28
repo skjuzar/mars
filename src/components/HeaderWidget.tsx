@@ -30,7 +30,13 @@ interface GeoNamazData {
   hijri: { formatted: string };
   gregorian: string;
   location: { city: string; state: string; formattedAddress: string };
-  namaz: { sihoriEnd: string; fajr: string; zawal: string; maghrib: string };
+  namaz: {
+    sihoriEnd: string;
+    fajrStart: string;
+    sunrise: string;
+    zawal: string;
+    maghrib: string;
+  };
 }
 
 export function TopRightHijriNamazWidget() {
@@ -113,7 +119,10 @@ export function TopRightHijriNamazWidget() {
           <strong className="text-amber-300">Sihori End:</strong> {data.namaz.sihoriEnd}
         </span>
         <span>
-          <strong className="text-amber-300">Fajr:</strong> {data.namaz.fajr}
+          <strong className="text-amber-300">Fajr Start:</strong> {data.namaz.fajrStart}
+        </span>
+        <span>
+          <strong className="text-amber-300">Sunrise:</strong> {data.namaz.sunrise}
         </span>
         <span>
           <strong className="text-amber-300">Zawal:</strong> {data.namaz.zawal}
@@ -168,7 +177,7 @@ export function AppHeader({
     { href: "/admin/events", label: "Event Master", icon: Compass },
     { href: "/admin/members", label: "Members", icon: Users },
     { href: "/admin/kpis", label: "KPI's", icon: BarChart3 },
-    { href: "/admin/jaali-waitlist", label: "Jaali Waitlist", icon: ListOrdered },
+    { href: "/admin/jaali-waitlist", label: "Jaali Seats & Waitlist", icon: ListOrdered },
     { href: "/admin/phase3-seating", label: "Lailat-ul Qadr Seating", icon: Armchair },
   ];
 

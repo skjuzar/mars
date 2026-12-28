@@ -7,13 +7,22 @@ import {
   Calculator,
   CalendarDays,
   Layers,
+  UserX,
   Users,
   X,
 } from "lucide-react";
 import { PortalShell } from "@/components/PortalShell";
 import { formatDualDate } from "@/lib/hijri";
 
-type KpiMenuId = "seating" | "members" | "sherullah_quota" | "rolling_attendance";
+import type { LqCapacityDemandSummary } from "@/lib/phase3-seating";
+
+type KpiMenuId =
+  | "seating"
+  | "members"
+  | "sherullah_quota"
+  | "sherullah_unsigned"
+  | "lq_capacity"
+  | "rolling_attendance";
 
 type SeatTypeKey =
   | "general"
@@ -64,12 +73,16 @@ interface MemberKpis {
 
 interface SherullahQuotaKpi {
   eventId: string;
+  rawJaaliSeatsPerDay?: number;
+  reservedJaaliPerDay?: number;
   jaaliSeatsPerDay: number;
   nonLqDays: number;
   weekendDays: number;
   totalSeatDays: number;
   eligibleDailyMembers: number;
   eligibleWeekendMembers: number;
+  eligibleOtherMembers?: number;
+  eligibleRequestingMembers?: number;
   weightedDemand: number;
   fairShareRate: number;
   dailyQuota: number;
@@ -83,6 +96,16 @@ interface SherullahQuotaKpi {
     hof_id: string;
     name: string;
     reasons: string[];
+  }>;
+  eligibleQuotaMembers?: Array<{
+    its_number: string;
+    hof_id: string;
+    name: string;
+    signupType: string;
+    isDaily: boolean;
+    signedUpDays: number;
+    calculatedQuota: number;
+    assignedQuota: number;
   }>;
 }
 
@@ -104,6 +127,7 @@ interface RollingDayAttendance {
 
 interface KpiResponse {
   versions: Array<{ id: string; version_name: string; is_active: boolean }>;
+  collections?: Array<{ id: string; collection_name: string; is_active: boolean }>;
   selectedVersionId: string | null;
   totalCapacity: number;
   bySeatType: Record<SeatTypeKey, number>;
@@ -111,6 +135,21 @@ interface KpiResponse {
   memberKpis?: MemberKpis;
   sherullahEvents?: Array<{ id: string; title: string; sherullah_phase?: string }>;
   sherullahQuotaKpi?: SherullahQuotaKpi | null;
+  sherullahUnsignedKpi?: {
+    eventId: string;
+    totalEligibleMembers: number;
+    signedUpCount: number;
+    notSignedUpCount: number;
+    ageGroups: {
+      "7-13": number;
+      "14-18": number;
+      "19-26": number;
+      "27-69": number;
+      ">=70": number;
+    };
+    unsignedMembers: HofMemberItem[];
+  } | null;
+  lqCapacityDemand?: LqCapacityDemandSummary | null;
   rollingFiveDays?: RollingDayAttendance[];
 }
 
@@ -208,6 +247,10 @@ export default function AdminKpisPage() {
   const [ineligibleDrilldown, setIneligibleDrilldown] = useState<
     SherullahQuotaKpi["ineligibleMembers"] | null
   >(null);
+  const [quotaAuditDrilldown, setQuotaAuditDrilldown] = useState<{
+    title: string;
+    members: NonNullable<SherullahQuotaKpi["eligibleQuotaMembers"]>;
+  } | null>(null);
   const [drilldown, setDrilldown] = useState<{
     title: string;
     members: HofMemberItem[];
@@ -263,6 +306,18 @@ export default function AdminKpisPage() {
       icon: Calculator,
     },
     {
+      id: "sherullah_unsigned",
+      label: "Sherullah Not Signed Up",
+      desc: "Unsigned Age Breakdown",
+      icon: UserX,
+    },
+    {
+      id: "lq_capacity",
+      label: "Lailat-ul Qadr Capacity",
+      desc: "Demand vs. Capacity by Type",
+      icon: Layers,
+    },
+    {
       id: "rolling_attendance",
       label: "Rolling 5-Day Sign-up",
       desc: "Next 5 Event Days Breakdown",
@@ -272,6 +327,8 @@ export default function AdminKpisPage() {
 
   const mk = data?.memberKpis;
   const sq = data?.sherullahQuotaKpi;
+  const su = data?.sherullahUnsignedKpi;
+  const lq = data?.lqCapacityDemand;
 
   return (
     <PortalShell>
@@ -351,7 +408,7 @@ export default function AdminKpisPage() {
                       By Floor, Section, and Seat Type
                     </p>
                   </div>
-                  {data.versions.length > 0 && (
+                  {(data.versions.length > 0 || (data.collections?.length ?? 0) > 0) && (
                     <div className="flex items-center gap-2">
                       <Layers className="w-4 h-4 text-emerald-700" />
                       <select
@@ -363,14 +420,24 @@ export default function AdminKpisPage() {
                         }}
                         className="px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white font-medium"
                       >
-                        <option value="all_active">
-                          Total (All Active Versions)
-                        </option>
-                        {data.versions.map((v) => (
-                          <option key={v.id} value={v.id}>
-                            {v.version_name} ({v.is_active ? "Active" : "Inactive"})
-                          </option>
-                        ))}
+                        {data.collections && data.collections.length > 0 && (
+                          <optgroup label="Active Seat Master Collections">
+                            {data.collections.map((c) => (
+                              <option key={c.id} value={`collection:${c.id}`}>
+                                Collection: {c.collection_name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {data.versions.length > 0 && (
+                          <optgroup label="Individual Seat Master Versions">
+                            {data.versions.map((v) => (
+                              <option key={v.id} value={v.id}>
+                                {v.version_name} ({v.is_active ? "Active" : "Inactive"})
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
                       </select>
                     </div>
                   )}
@@ -815,8 +882,8 @@ export default function AdminKpisPage() {
                       Sherullah Jaali Quota Calculation
                     </h2>
                     <p className="text-xs text-slate-500">
-                      Proportional Daily vs. Weekend quota calculation and
-                      ineligibility audit.
+                      Per-member proportional quota based on actual confirmed
+                      non-Lailat-ul-Qadr sign-up days and ineligibility audit.
                     </p>
                   </div>
                   {(data.sherullahEvents || []).length > 0 && (
@@ -853,28 +920,59 @@ export default function AdminKpisPage() {
                           {sq.totalRegistered}
                         </div>
                       </div>
-                      <div className="bg-white rounded-xl border border-teal-200 p-4 shadow-sm">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setQuotaAuditDrilldown({
+                            title: "Jaali Daily Requesting Members",
+                            members: (sq.eligibleQuotaMembers || []).filter(
+                              (m) => m.isDaily
+                            ),
+                          })
+                        }
+                        className="text-left bg-white rounded-xl border border-teal-200 p-4 shadow-sm hover:bg-teal-50/70 transition-colors"
+                      >
                         <div className="text-[11px] text-teal-800 font-semibold uppercase">
                           Jaali Daily Req
                         </div>
                         <div className="text-2xl font-bold text-slate-900 mt-1">
                           {sq.eligibleDailyMembers}
                         </div>
-                      </div>
-                      <div className="bg-white rounded-xl border border-sky-200 p-4 shadow-sm">
+                        <div className="text-[10px] text-teal-700 mt-0.5">
+                          Click to view quotas &rarr;
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setQuotaAuditDrilldown({
+                            title: "Jaali Non-Daily Requesting Members",
+                            members: (sq.eligibleQuotaMembers || []).filter(
+                              (m) => !m.isDaily
+                            ),
+                          })
+                        }
+                        className="text-left bg-white rounded-xl border border-sky-200 p-4 shadow-sm hover:bg-sky-50/70 transition-colors"
+                      >
                         <div className="text-[11px] text-sky-800 font-semibold uppercase">
-                          Jaali Weekend Req
+                          Jaali Non-Daily Req
                         </div>
                         <div className="text-2xl font-bold text-slate-900 mt-1">
-                          {sq.eligibleWeekendMembers}
+                          {sq.eligibleWeekendMembers + (sq.eligibleOtherMembers || 0)}
                         </div>
-                      </div>
+                        <div className="text-[10px] text-sky-700 mt-0.5">
+                          Click to view quotas &rarr;
+                        </div>
+                      </button>
                       <div className="bg-emerald-50 rounded-xl border border-emerald-200 p-4 shadow-sm">
                         <div className="text-[11px] text-emerald-900 font-semibold uppercase">
-                          Daily / Wknd Quota
+                          Daily / Non-Daily Quota
                         </div>
                         <div className="text-2xl font-extrabold text-emerald-900 mt-1">
                           {sq.dailyQuota} / {sq.weekendQuota}
+                        </div>
+                        <div className="text-[10px] text-emerald-800 mt-0.5">
+                          Non-Daily scales per member by signed-up days
                         </div>
                       </div>
                       <button
@@ -907,8 +1005,16 @@ export default function AdminKpisPage() {
                             1. Supply (Jaali Seat-Days)
                           </div>
                           <div>
-                            Jaali Seats per Day (J):{" "}
+                            Net Jaali Seats per Day (J):{" "}
                             <strong>{sq.jaaliSeatsPerDay}</strong>
+                            {sq.rawJaaliSeatsPerDay !== undefined &&
+                              sq.reservedJaaliPerDay !== undefined && (
+                                <span className="text-slate-500">
+                                  {" "}
+                                  ({sq.rawJaaliSeatsPerDay} total &minus;{" "}
+                                  {sq.reservedJaaliPerDay} reserved/day)
+                                </span>
+                              )}
                           </div>
                           <div>
                             Non-Lailat-ul-Qadr Days (D_all):{" "}
@@ -923,14 +1029,24 @@ export default function AdminKpisPage() {
 
                         <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
                           <div className="font-semibold text-slate-700">
-                            2. Weighted Demand &amp; Fair Share
+                            2. Actual Sign-Up Demand &amp; Fair Share
                           </div>
                           <div>
-                            Weighted Demand (W_total):{" "}
+                            Total Signed-Up Member-Days (W_total):{" "}
                             <strong>{sq.weightedDemand}</strong>
+                            {sq.eligibleRequestingMembers !== undefined && (
+                              <span className="text-slate-500">
+                                {" "}
+                                across {sq.eligibleRequestingMembers} eligible
+                                members
+                                {(sq.eligibleOtherMembers ?? 0) > 0
+                                  ? ` (incl. ${sq.eligibleOtherMembers} LF/custom)`
+                                  : ""}
+                              </span>
+                            )}
                           </div>
                           <div>
-                            Fair Share Rate (r = C_total / W_total):{" "}
+                            Fair Share Rate (r = min(100%, C_total / W_total)):{" "}
                             <strong>{(sq.fairShareRate * 100).toFixed(1)}%</strong>
                           </div>
                           <div>
@@ -940,7 +1056,589 @@ export default function AdminKpisPage() {
                           </div>
                         </div>
                       </div>
+
+                      <div className="p-3 rounded-lg bg-emerald-50/70 border border-emerald-200 text-emerald-950 space-y-1">
+                        <div className="font-semibold">
+                          How Each Member&apos;s Jaali Quota Is Calculated
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-emerald-900">
+                          Each Jaali-eligible member&apos;s quota is calculated
+                          individually from their{" "}
+                          <strong>
+                            actual confirmed non-Lailat-ul-Qadr sign-up days
+                          </strong>{" "}
+                          using{" "}
+                          <code className="bg-white/80 px-1 py-0.5 rounded border border-emerald-200">
+                            floor(Fair Share Rate &times; Signed-Up Non-LQ Days)
+                          </code>{" "}
+                          (minimum 1 day when seats are available). A Weekend
+                          member who also signs up for extra weekdays—or a
+                          Layali Fadhela / custom-day member—receives a
+                          proportionally higher quota for those extra days.
+                        </p>
+                      </div>
                     </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {data && activeKpi === "sherullah_unsigned" && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                  <div>
+                    <h2 className="font-bold text-slate-900">
+                      Sherullah — Members Not Signed Up Yet
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Age breakdown of eligible members (Age &ge; 7) who have
+                      not signed up yet for the selected Sherullah event.
+                    </p>
+                  </div>
+                  {(data.sherullahEvents || []).length > 0 && (
+                    <select
+                      value={sherullahEventId}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        setSherullahEventId(id);
+                        loadKpis(versionId || undefined, id);
+                      }}
+                      className="px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white font-medium"
+                    >
+                      {(data.sherullahEvents || []).map((ev) => (
+                        <option key={ev.id} value={ev.id}>
+                          {ev.title} ({ev.sherullah_phase || "phase_1"})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                {!su ? (
+                  <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+                    No Sherullah events found.
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div className="bg-emerald-900 text-white rounded-xl p-4 shadow-sm">
+                        <div className="text-[11px] text-emerald-200 font-semibold uppercase">
+                          Eligible Members (Age &ge; 7)
+                        </div>
+                        <div className="text-2xl font-extrabold mt-1">
+                          {su.totalEligibleMembers}
+                        </div>
+                      </div>
+                      <div className="bg-white rounded-xl border border-emerald-200 p-4 shadow-sm">
+                        <div className="text-[11px] text-emerald-800 font-semibold uppercase">
+                          Signed Up
+                        </div>
+                        <div className="text-2xl font-bold text-emerald-900 mt-1">
+                          {su.signedUpCount}
+                          <span className="text-sm font-medium text-emerald-700 ml-1.5">
+                            (
+                            {su.totalEligibleMembers > 0
+                              ? Math.round(
+                                  (su.signedUpCount / su.totalEligibleMembers) *
+                                    100
+                                )
+                              : 0}
+                            %)
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDrilldown({
+                            title: `Not Signed Up Yet (${su.notSignedUpCount})`,
+                            members: su.unsignedMembers,
+                          })
+                        }
+                        className="text-left bg-amber-50 rounded-xl border border-amber-300 p-4 shadow-sm hover:bg-amber-100/70 transition-colors"
+                      >
+                        <div className="text-[11px] text-amber-900 font-semibold uppercase">
+                          Not Signed Up Yet
+                        </div>
+                        <div className="text-2xl font-extrabold text-amber-900 mt-1">
+                          {su.notSignedUpCount}
+                        </div>
+                        <div className="text-[10px] text-amber-800 mt-0.5">
+                          Click to view member list &rarr;
+                        </div>
+                      </button>
+                    </div>
+
+                    <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+                      <div>
+                        <h3 className="font-bold text-slate-900 text-sm">
+                          Unsigned Members — Age Group Breakdown
+                        </h3>
+                        <p className="text-xs text-slate-500">
+                          Click any age group to view the unsigned members in
+                          that range.
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                        {AGE_GROUPS.filter((g) => g.key !== "0-6").map((g) => {
+                          const count =
+                            su.ageGroups[
+                              g.key as keyof typeof su.ageGroups
+                            ] || 0;
+                          const pct =
+                            su.notSignedUpCount > 0
+                              ? Math.round((count / su.notSignedUpCount) * 100)
+                              : 0;
+                          const groupMembers = su.unsignedMembers.filter((m) => {
+                            if (g.key === "7-13")
+                              return m.age >= 7 && m.age <= 13;
+                            if (g.key === "14-18")
+                              return m.age >= 14 && m.age <= 18;
+                            if (g.key === "19-26")
+                              return m.age >= 19 && m.age <= 26;
+                            if (g.key === "27-69")
+                              return m.age >= 27 && m.age <= 69;
+                            return m.age >= 70;
+                          });
+                          return (
+                            <button
+                              key={g.key}
+                              type="button"
+                              onClick={() =>
+                                setDrilldown({
+                                  title: `Unsigned Members — ${g.label} (${count})`,
+                                  members: groupMembers,
+                                })
+                              }
+                              className="text-left rounded-xl border border-slate-200 p-3.5 hover:bg-slate-50 transition-colors"
+                            >
+                              <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
+                                <span>{g.label}</span>
+                                <span className="text-slate-500">{pct}%</span>
+                              </div>
+                              <div className="text-2xl font-bold text-slate-900 mt-1">
+                                {count}
+                              </div>
+                              <div className="h-1.5 w-full rounded-full bg-slate-100 mt-2 overflow-hidden">
+                                <div
+                                  style={{ width: `${pct}%` }}
+                                  className={`h-full ${g.color}`}
+                                />
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {data && activeKpi === "lq_capacity" && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                  <div>
+                    <h2 className="font-bold text-slate-900">
+                      Lailat-ul Qadr Capacity vs. Demand
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Compares Seat Master Collection capacity against rule-based
+                      sign-up demand by seating type.
+                    </p>
+                  </div>
+                  {(data.sherullahEvents || []).length > 0 && (
+                    <select
+                      value={sherullahEventId}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        setSherullahEventId(id);
+                        loadKpis(versionId || undefined, id);
+                      }}
+                      className="px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white font-medium"
+                    >
+                      {(data.sherullahEvents || []).map((ev) => (
+                        <option key={ev.id} value={ev.id}>
+                          {ev.title} ({ev.sherullah_phase || "phase_1"})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                {!lq ? (
+                  <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+                    No Lailat-ul Qadr slot found for this Sherullah event.
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      <div className="bg-emerald-900 text-white rounded-xl p-4 shadow-sm">
+                        <div className="text-[11px] text-emerald-200 font-semibold uppercase">
+                          Capacity Available
+                        </div>
+                        <div className="text-2xl font-extrabold mt-1">
+                          {lq.totalCapacity}
+                        </div>
+                        <div className="text-[10px] text-emerald-200/80 mt-0.5">
+                          {lq.slotLabel}
+                        </div>
+                      </div>
+                      <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                        <div className="text-[11px] text-slate-600 font-semibold uppercase">
+                          Total Demand
+                        </div>
+                        <div className="text-2xl font-bold text-slate-900 mt-1">
+                          {lq.totalDemand}
+                        </div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">
+                          Incl. {lq.guestDemandCount} Guest(s)
+                        </div>
+                      </div>
+                      <div className="bg-white rounded-xl border border-sky-200 p-4 shadow-sm">
+                        <div className="text-[11px] text-sky-800 font-semibold uppercase">
+                          Seats Assigned
+                        </div>
+                        <div className="text-2xl font-bold text-sky-900 mt-1">
+                          {lq.totalAssigned}
+                        </div>
+                        <div className="text-[10px] text-sky-700 mt-0.5">
+                          {lq.totalDemand - lq.totalAssigned} unassigned
+                        </div>
+                      </div>
+                      <div
+                        className={`rounded-xl border p-4 shadow-sm ${
+                          lq.netSurplusOrDeficit >= 0
+                            ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                            : "bg-rose-50 border-rose-200 text-rose-900"
+                        }`}
+                      >
+                        <div className="text-[11px] font-semibold uppercase">
+                          Net Surplus / Deficit
+                        </div>
+                        <div className="text-2xl font-extrabold mt-1">
+                          {lq.netSurplusOrDeficit >= 0
+                            ? `+${lq.netSurplusOrDeficit}`
+                            : lq.netSurplusOrDeficit}
+                        </div>
+                        <div className="text-[10px] mt-0.5">
+                          {lq.netSurplusOrDeficit >= 0
+                            ? "Overall capacity sufficient"
+                            : "Overall seat shortage"}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm overflow-x-auto space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="font-bold text-slate-900 text-sm">
+                          Capacity vs. Demand by Seat Type
+                        </h3>
+                        <span className="text-[11px] text-slate-500">
+                          Guests are included in General demand unless mapped to
+                          a specific rule/zone.
+                        </span>
+                      </div>
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200 text-slate-600">
+                            <th className="py-2 pr-3 font-semibold">Seat Type</th>
+                            <th className="py-2 px-3 font-semibold text-right">
+                              Capacity
+                            </th>
+                            <th className="py-2 px-3 font-semibold text-right">
+                              Demand
+                            </th>
+                            <th className="py-2 px-3 font-semibold text-right">
+                              Assigned
+                            </th>
+                            <th className="py-2 px-3 font-semibold text-right">
+                              Surplus / Deficit
+                            </th>
+                            <th className="py-2 pl-3 font-semibold">
+                              Requirement
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {lq.rows.map((r) => (
+                            <tr key={r.seatType}>
+                              <td className="py-2.5 pr-3 font-semibold text-slate-900">
+                                {r.label}
+                                {r.seatType === "general" &&
+                                  lq.guestDemandCount > 0 && (
+                                    <span className="ml-1.5 text-[10px] font-normal text-slate-500">
+                                      (incl. {lq.guestDemandCount} Guest)
+                                    </span>
+                                  )}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-medium text-slate-800">
+                                {r.capacity}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-medium text-slate-800">
+                                {r.demand}
+                              </td>
+                              <td className="py-2.5 px-3 text-right text-slate-600">
+                                {r.assigned}
+                              </td>
+                              <td className="py-2.5 px-3 text-right">
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded-full font-bold ${
+                                    r.surplusOrDeficit < 0
+                                      ? "bg-rose-100 text-rose-800"
+                                      : r.surplusOrDeficit > 0
+                                      ? "bg-emerald-100 text-emerald-800"
+                                      : "bg-slate-100 text-slate-700"
+                                  }`}
+                                >
+                                  {r.surplusOrDeficit > 0
+                                    ? `+${r.surplusOrDeficit}`
+                                    : r.surplusOrDeficit}
+                                </span>
+                              </td>
+                              <td className="py-2.5 pl-3 text-[11px] text-slate-600">
+                                {r.strict
+                                  ? "Strict match"
+                                  : "Flexible / Overflow"}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {/* Zone-Grouped Capacity vs Combined Rule Group Demand */}
+                    {lq.byZonePool && lq.byZonePool.length > 0 && (
+                      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm overflow-x-auto space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="font-bold text-slate-900 text-sm">
+                            Zone Capacity vs. Combined Rule-Group Demand
+                          </h3>
+                          <span className="text-[11px] text-slate-500">
+                            Capacity is grouped by shared zone pool (no
+                            double-counting). Click any Rule Group to view its
+                            members.
+                          </span>
+                        </div>
+                        <div className="space-y-3">
+                          {lq.byZonePool.map((pool) => (
+                            <div
+                              key={pool.poolId}
+                              className="rounded-xl border border-slate-200 overflow-hidden"
+                            >
+                              <div className="bg-slate-100/90 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                                <div className="font-bold text-slate-900">
+                                  {pool.poolName}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-4">
+                                  <span>
+                                    Pool Capacity:{" "}
+                                    <strong>{pool.poolCapacity}</strong>
+                                  </span>
+                                  <span>
+                                    Combined Demand:{" "}
+                                    <strong>{pool.combinedDemand}</strong>
+                                  </span>
+                                  <span>
+                                    Assigned:{" "}
+                                    <strong className="text-sky-800">
+                                      {pool.totalAssigned}
+                                    </strong>
+                                  </span>
+                                  <span
+                                    className={`px-2.5 py-0.5 rounded-full font-bold ${
+                                      pool.surplusOrDeficit < 0
+                                        ? "bg-rose-100 text-rose-800"
+                                        : pool.surplusOrDeficit > 0
+                                        ? "bg-emerald-100 text-emerald-800"
+                                        : "bg-slate-200 text-slate-800"
+                                    }`}
+                                  >
+                                    {pool.surplusOrDeficit > 0
+                                      ? `+${pool.surplusOrDeficit} Surplus`
+                                      : pool.surplusOrDeficit < 0
+                                      ? `${pool.surplusOrDeficit} Deficit`
+                                      : "0 Exact"}
+                                  </span>
+                                </div>
+                              </div>
+                              {pool.ruleGroups.length > 0 ? (
+                                <table className="w-full text-xs text-left border-collapse">
+                                  <thead>
+                                    <tr className="border-b border-slate-200 text-slate-500 bg-white">
+                                      <th className="py-1.5 px-4 font-semibold">
+                                        Rule Group
+                                      </th>
+                                      <th className="py-1.5 px-3 font-semibold">
+                                        Target Cascade
+                                      </th>
+                                      <th className="py-1.5 px-3 font-semibold text-right">
+                                        Demand (Seats)
+                                      </th>
+                                      <th className="py-1.5 px-4 font-semibold text-right">
+                                        Assigned
+                                      </th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100 bg-white">
+                                    {pool.ruleGroups.map((g) => (
+                                      <tr
+                                        key={g.ruleName}
+                                        onClick={() =>
+                                          setDrilldown({
+                                            title: `${g.ruleName} (${g.members.length} members)`,
+                                            members: g.members,
+                                          })
+                                        }
+                                        className="cursor-pointer hover:bg-emerald-50/50 transition-colors"
+                                      >
+                                        <td className="py-2 px-4 font-semibold text-emerald-900 underline decoration-emerald-300 underline-offset-2">
+                                          {g.ruleName}
+                                          {g.adjacentChildSeats > 0 && (
+                                            <span className="ml-1.5 text-[10px] font-normal text-orange-700 no-underline">
+                                              ({g.memberCount} +{" "}
+                                              {g.adjacentChildSeats} child)
+                                            </span>
+                                          )}
+                                          {g.note && (
+                                            <span className="ml-1.5 text-[10px] font-normal text-slate-500 no-underline">
+                                              ({g.note})
+                                            </span>
+                                          )}
+                                        </td>
+                                        <td className="py-2 px-3 text-[11px] text-slate-600">
+                                          {g.targetZones}
+                                        </td>
+                                        <td className="py-2 px-3 text-right font-medium text-slate-800">
+                                          {g.demandSeats}
+                                        </td>
+                                        <td className="py-2 px-4 text-right text-sky-700 font-medium">
+                                          {g.assigned}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              ) : (
+                                <div className="px-4 py-2 text-[11px] text-slate-500 bg-white">
+                                  No attendees currently matched to this pool.
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Breakdown by Version & Zone */}
+                    {lq.byZone && lq.byZone.length > 0 && (
+                      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm overflow-x-auto space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="font-bold text-slate-900 text-sm">
+                            Breakdown by Seat Master Version &amp; Zone
+                          </h3>
+                          <span className="text-[11px] text-slate-500">
+                            Shows physical capacity, assigned/open seats, and
+                            any zone-targeted rule demand.
+                          </span>
+                        </div>
+                        <table className="w-full text-xs text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 text-slate-600">
+                              <th className="py-2 pr-3 font-semibold">
+                                Version / Floor / Zone
+                              </th>
+                              <th className="py-2 px-3 font-semibold">
+                                Seat Types
+                              </th>
+                              <th className="py-2 px-3 font-semibold text-right">
+                                Capacity
+                              </th>
+                              <th className="py-2 px-3 font-semibold text-right">
+                                Assigned
+                              </th>
+                              <th className="py-2 px-3 font-semibold text-right">
+                                Open
+                              </th>
+                              <th className="py-2 pl-3 font-semibold text-right">
+                                Rule Demand
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {lq.byZone.map((z) => {
+                              const typeTags = [
+                                z.byType.chair > 0
+                                  ? `Chair: ${z.byType.chair}`
+                                  : null,
+                                z.byType.plus_child > 0
+                                  ? `+Child: ${z.byType.plus_child}`
+                                  : null,
+                                z.byType.child > 0
+                                  ? `Child: ${z.byType.child}`
+                                  : null,
+                                z.byType.jaali > 0
+                                  ? `Jaali: ${z.byType.jaali}`
+                                  : null,
+                                z.byType.vip > 0
+                                  ? `VIP: ${z.byType.vip}`
+                                  : null,
+                                z.byType.general > 0
+                                  ? `General: ${z.byType.general}`
+                                  : null,
+                              ].filter(Boolean);
+                              return (
+                                <tr key={z.zoneId}>
+                                  <td className="py-2.5 pr-3">
+                                    <div className="font-semibold text-slate-900">
+                                      {z.zoneName}
+                                    </div>
+                                    <div className="text-[11px] text-slate-500">
+                                      {z.versionName} &bull; {z.floorName}
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-3 text-[11px] text-slate-700">
+                                    {typeTags.join(" • ") || "—"}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right font-medium text-slate-800">
+                                    {z.capacity}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right text-sky-700 font-medium">
+                                    {z.assigned}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right">
+                                    <span
+                                      className={`inline-block px-2 py-0.5 rounded-full font-semibold ${
+                                        z.open === 0
+                                          ? "bg-slate-100 text-slate-600"
+                                          : "bg-emerald-100 text-emerald-800"
+                                      }`}
+                                    >
+                                      {z.open}
+                                    </span>
+                                  </td>
+                                  <td className="py-2.5 pl-3 text-right text-slate-700">
+                                    {z.targetedRuleDemand > 0 ? (
+                                      <span
+                                        className={`font-semibold ${
+                                          z.targetedRuleDemand > z.capacity
+                                            ? "text-rose-700"
+                                            : "text-slate-900"
+                                        }`}
+                                      >
+                                        {z.targetedRuleDemand}
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-400">—</span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
                   </>
                 )}
               </div>
@@ -1000,6 +1698,78 @@ export default function AdminKpisPage() {
               <button
                 type="button"
                 onClick={() => setIneligibleDrilldown(null)}
+                className="px-4 py-1.5 rounded-lg border border-slate-300 text-sm"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Member Jaali Quota Audit Modal */}
+      {quotaAuditDrilldown && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-xl max-w-3xl w-full p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+              <h2 className="font-bold text-slate-900 text-sm">
+                {quotaAuditDrilldown.title} ({quotaAuditDrilldown.members.length})
+              </h2>
+              <button
+                type="button"
+                onClick={() => setQuotaAuditDrilldown(null)}
+                title="Close"
+                className="p-1 rounded hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="max-h-96 overflow-y-auto">
+              <table className="w-full text-xs text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2 px-2">Name</th>
+                    <th className="py-2 px-2">ITS #</th>
+                    <th className="py-2 px-2">HOF ID</th>
+                    <th className="py-2 px-2">Sign-Up</th>
+                    <th className="py-2 px-2 text-right">Non-LQ Days</th>
+                    <th className="py-2 px-2 text-right">Calc Quota</th>
+                    <th className="py-2 px-2 text-right">Assigned Quota</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {quotaAuditDrilldown.members.map((m) => (
+                    <tr key={m.its_number}>
+                      <td className="py-2 px-2 font-semibold text-slate-900">
+                        {m.name}
+                      </td>
+                      <td className="py-2 px-2 font-mono text-slate-600">
+                        {m.its_number}
+                      </td>
+                      <td className="py-2 px-2 font-mono text-slate-600">
+                        {m.hof_id}
+                      </td>
+                      <td className="py-2 px-2 text-slate-700">
+                        {m.signupType}
+                      </td>
+                      <td className="py-2 px-2 text-right font-medium text-slate-800">
+                        {m.signedUpDays}
+                      </td>
+                      <td className="py-2 px-2 text-right font-bold text-emerald-800">
+                        {m.calculatedQuota}
+                      </td>
+                      <td className="py-2 px-2 text-right font-bold text-sky-800">
+                        {m.assignedQuota}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="flex justify-end pt-2 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setQuotaAuditDrilldown(null)}
                 className="px-4 py-1.5 rounded-lg border border-slate-300 text-sm"
               >
                 Close

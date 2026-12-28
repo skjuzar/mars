@@ -25,21 +25,32 @@ export async function getAuthenticatedContext() {
 
   const contactIts = (contactMatches || []).map((c) => c.its_number);
 
-  const { data: directMembers } = await admin
+  const { data: byAuthUser } = await admin
     .from("member_profiles")
     .select("*")
-    .or(
-      contactIts.length > 0
-        ? `auth_user_id.eq.${user.id},its_number.in.(${contactIts.join(",")})`
-        : `auth_user_id.eq.${user.id}`
-    );
+    .eq("auth_user_id", user.id);
+
+  let byContact: MemberProfile[] = [];
+  if (contactIts.length > 0) {
+    const { data: contactMembers } = await admin
+      .from("member_profiles")
+      .select("*")
+      .in("its_number", contactIts);
+    byContact = (contactMembers || []) as MemberProfile[];
+  }
+
+  const directMap = new Map<string, MemberProfile>();
+  for (const m of [...((byAuthUser || []) as MemberProfile[]), ...byContact]) {
+    directMap.set(m.its_number, m);
+  }
+  const directMembers = Array.from(directMap.values());
 
   const hofIds = Array.from(
-    new Set((directMembers || []).map((m) => m.hof_id).filter(Boolean))
+    new Set(directMembers.map((m) => m.hof_id).filter(Boolean))
   );
 
   // 2. Fetch all family members sharing those HOF IDs
-  let familyRaw: MemberProfile[] = directMembers || [];
+  let familyRaw: MemberProfile[] = directMembers;
   if (hofIds.length > 0) {
     const { data: hofMembers } = await admin
       .from("member_profiles")
@@ -60,11 +71,12 @@ export async function getAuthenticatedContext() {
     };
   });
 
-  // Determine highest role among linked members
-  const roles = familyMembers.map((m) => m.role);
+  // Determine role strictly from the authenticated user's own direct profile(s),
+  // never inherited from other family members sharing the same HOF ID.
+  const ownRoles = directMembers.map((m) => m.role);
   let role: UserRole = "member";
-  if (roles.includes("super_admin")) role = "super_admin";
-  else if (roles.includes("admin")) role = "admin";
+  if (ownRoles.includes("super_admin")) role = "super_admin";
+  else if (ownRoles.includes("admin")) role = "admin";
 
   const hasSmallChildren = familyMembers.some(
     (m) =>

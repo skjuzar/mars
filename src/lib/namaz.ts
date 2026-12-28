@@ -2,7 +2,8 @@ import SunCalc from "suncalc";
 
 export interface NamazTimings {
   sihoriEnd: string;
-  fajr: string;
+  fajrStart: string;
+  sunrise: string;
   zawal: string;
   maghrib: string;
 }
@@ -28,7 +29,8 @@ function formatTime(date: Date, timeZone?: string): string {
 /**
  * Computes Namaz timings per community specification:
  * - Sihori End = Start of Astronomical Twilight (nightEnd)
- * - Fajr = Sunrise
+ * - Fajr Start = Start of Nautical Twilight (nauticalDawn)
+ * - Sunrise = Sunrise
  * - Zawal = Solar Noon
  * - Maghrib = Sunset
  */
@@ -42,7 +44,8 @@ export function calculateNamazTimings(
 
   return {
     sihoriEnd: formatTime(times.nightEnd, timeZone),
-    fajr: formatTime(times.sunrise, timeZone),
+    fajrStart: formatTime(times.nauticalDawn, timeZone),
+    sunrise: formatTime(times.sunrise, timeZone),
     zawal: formatTime(times.solarNoon, timeZone),
     maghrib: formatTime(times.sunset, timeZone),
   };

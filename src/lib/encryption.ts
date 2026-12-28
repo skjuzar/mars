@@ -7,8 +7,14 @@ function getEncryptionKey(): Buffer {
   if (hexKey.length === 64 && /^[0-9a-fA-F]+$/.test(hexKey)) {
     return Buffer.from(hexKey, "hex");
   }
-  // Fallback deterministic 32-byte key derivation for local dev if env not set
-  const fallback = process.env.SUPABASE_SERVICE_ROLE_KEY || "dev-local-encryption-secret-key-32";
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "APP_ENCRYPTION_KEY must be set to a 64-character hex string in production."
+    );
+  }
+  // Fallback deterministic 32-byte key derivation for local dev only
+  const fallback =
+    process.env.SUPABASE_SERVICE_ROLE_KEY || "dev-local-encryption-secret-key-32";
   return crypto.createHash("sha256").update(fallback).digest();
 }
 
