@@ -25,25 +25,31 @@ import { formatDualDate } from "@/lib/hijri";
 import type {
   EventRecord,
   EventSlot,
+  LqCompanionSeat,
   Phase3SeatingRule,
   Seat,
   SeatMasterCollection,
   SeatZone,
   UserRole,
+  ZoneStep,
 } from "@/types/database";
 
 interface Phase3Attendee {
   its_number: string;
   hof_id: string;
   first_name: string;
+  middle_name: string | null;
   last_name: string;
   name: string;
   initials: string;
   age: number;
   title: string | null;
+  guest?: boolean;
+  hof_riba?: boolean;
   chair: boolean;
   is_vip: boolean;
   has_small_child: boolean;
+  adjacent_child_seats_needed?: number;
   daily: boolean;
   phase2_jaali_days: number;
   signup_id: string | null;
@@ -54,6 +60,7 @@ interface Phase3Attendee {
   recommended_rule: string;
   recommended_seat_type: string;
   recommended_zone_name: string | null;
+  recommended_zone_steps?: ZoneStep[];
 }
 
 interface Phase3Layout {
@@ -85,9 +92,22 @@ export default function AdminPhase3SeatingPage() {
   const [rules, setRules] = useState<Phase3SeatingRule[]>([]);
   const [layouts, setLayouts] = useState<Phase3Layout[]>([]);
   const [attendees, setAttendees] = useState<Phase3Attendee[]>([]);
+  const [companionSeats, setCompanionSeats] = useState<LqCompanionSeat[]>([]);
   const [deficit, setDeficit] = useState<DeficitInfo | null>(null);
 
   const [leftTab, setLeftTab] = useState<"map" | "list">("map");
+  const [tileViewMode, setTileViewMode] = useState<"detailed" | "compact">(
+    "detailed"
+  );
+  const [unassignedViewMode, setUnassignedViewMode] = useState<
+    "grouped" | "flat"
+  >("grouped");
+  const [unassignedSort, setUnassignedSort] = useState<
+    "age_desc" | "hof_id" | "name"
+  >("age_desc");
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(
+    () => new Set()
+  );
   const [activeLayoutIdx, setActiveLayoutIdx] = useState(0);
   const [mapSearch, setMapSearch] = useState("");
   const [unassignedSearch, setUnassignedSearch] = useState("");
@@ -151,6 +171,7 @@ export default function AdminPhase3SeatingPage() {
     setRules(data.rules || []);
     setLayouts(data.layouts || []);
     setAttendees(data.attendees || []);
+    setCompanionSeats(data.companionSeats || []);
     setDeficit(data.deficit || null);
     setActiveLayoutIdx(0);
   };
@@ -166,6 +187,14 @@ export default function AdminPhase3SeatingPage() {
     }
     return m;
   }, [attendees]);
+
+  const companionBySeatId = useMemo(() => {
+    const m = new Map<string, LqCompanionSeat>();
+    for (const c of companionSeats) {
+      m.set(c.seat_id, c);
+    }
+    return m;
+  }, [companionSeats]);
 
   const seatMetaById = useMemo(() => {
     const m = new Map<
@@ -206,8 +235,13 @@ export default function AdminPhase3SeatingPage() {
 
   const filteredUnassigned = useMemo(() => {
     const q = unassignedSearch.trim().toLowerCase();
-    return unassignedAttendees.filter((a) => {
-      if (categoryFilter !== "ALL" && a.recommended_rule !== categoryFilter) {
+    const list = unassignedAttendees.filter((a) => {
+      if (categoryFilter === "GUEST") {
+        if (!a.guest) return false;
+      } else if (
+        categoryFilter !== "ALL" &&
+        a.recommended_rule !== categoryFilter
+      ) {
         return false;
       }
       if (!q) return true;
@@ -217,7 +251,47 @@ export default function AdminPhase3SeatingPage() {
         a.hof_id.toLowerCase().includes(q)
       );
     });
-  }, [unassignedAttendees, unassignedSearch, categoryFilter]);
+    return [...list].sort((a, b) => {
+      if (unassignedSort === "age_desc") return b.age - a.age;
+      if (unassignedSort === "hof_id") return a.hof_id.localeCompare(b.hof_id);
+      return a.name.localeCompare(b.name);
+    });
+  }, [unassignedAttendees, unassignedSearch, categoryFilter, unassignedSort]);
+
+  const groupedUnassigned = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        ruleName: string;
+        priority: number;
+        targetZones: string;
+        members: Phase3Attendee[];
+        extraChildSeats: number;
+      }
+    >();
+    for (const a of filteredUnassigned) {
+      if (!map.has(a.recommended_rule)) {
+        const steps = a.recommended_zone_steps || [];
+        const targetZones =
+          steps.length > 0
+            ? steps.map((s) => s.zone_name).join(" → ")
+            : a.recommended_zone_name || "Any Open Zone";
+        map.set(a.recommended_rule, {
+          ruleName: a.recommended_rule,
+          priority: a.recommended_priority,
+          targetZones,
+          members: [],
+          extraChildSeats: 0,
+        });
+      }
+      const g = map.get(a.recommended_rule)!;
+      g.members.push(a);
+      if (a.recommended_seat_type === "plus_child") {
+        g.extraChildSeats += a.adjacent_child_seats_needed || 0;
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.priority - b.priority);
+  }, [filteredUnassigned]);
 
   const runAction = async (
     payload: Record<string, unknown>,
@@ -310,9 +384,16 @@ export default function AdminPhase3SeatingPage() {
   const inspectedAttendee = inspectedSeatId
     ? attendeeBySeatId.get(inspectedSeatId) || null
     : null;
+  const inspectedCompanion = inspectedSeatId
+    ? companionBySeatId.get(inspectedSeatId) || null
+    : null;
+  const inspectedCompanionGuardian = inspectedCompanion
+    ? attendees.find((a) => a.its_number === inspectedCompanion.guardian_its_number) ||
+      null
+    : null;
 
   return (
-    <PortalShell onContextLoaded={(ctx) => setRole(ctx.role)}>
+    <PortalShell wide onContextLoaded={(ctx) => setRole(ctx.role)}>
       {role && role !== "admin" && role !== "super_admin" ? (
         <div className="bg-white rounded-xl border border-rose-200 p-6 text-sm text-rose-700">
           Access Denied: Admin or Super Admin role required.
@@ -518,6 +599,26 @@ export default function AdminPhase3SeatingPage() {
                 </button>
                 <button
                   type="button"
+                  disabled={busy || allPublished || assignedAttendees.length === 0}
+                  onClick={() => {
+                    if (
+                      confirm(
+                        "Reset ALL draft seat assignments (including pinned draft seats and companion holds)?"
+                      )
+                    ) {
+                      runAction(
+                        { action: "reset_draft" },
+                        "All draft seat assignments have been reset."
+                      );
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 text-rose-800 text-xs font-semibold flex items-center gap-1 disabled:opacity-40"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset Draft</span>
+                </button>
+                <button
+                  type="button"
                   disabled={busy || assignedAttendees.length === 0}
                   onClick={() => {
                     if (
@@ -575,10 +676,10 @@ export default function AdminPhase3SeatingPage() {
               </div>
             )}
 
-          {/* 70% / 30% Two-Panel Workbench */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {/* Left Panel (~70%): Seat Map & Assigned List */}
-            <div className="lg:col-span-8 bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-4">
+          {/* 75% / 25% Two-Panel Workbench */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            {/* Left Panel (~75% on xl): Seat Map & Assigned List */}
+            <div className="lg:col-span-8 xl:col-span-9 bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
                 <div className="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5">
                   <button
@@ -607,15 +708,47 @@ export default function AdminPhase3SeatingPage() {
                   </button>
                 </div>
 
-                <div className="relative w-full sm:w-64">
-                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={mapSearch}
-                    onChange={(e) => setMapSearch(e.target.value)}
-                    placeholder="Highlight Seat #, Name or ITS..."
-                    className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg"
-                  />
+                <div className="flex flex-wrap items-center gap-2">
+                  {leftTab === "map" && (
+                    <div
+                      role="group"
+                      aria-label="Seat tile density"
+                      className="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5 text-[11px] font-semibold"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setTileViewMode("detailed")}
+                        className={`px-2.5 py-1 rounded-md ${
+                          tileViewMode === "detailed"
+                            ? "bg-white text-emerald-800 shadow-xs"
+                            : "text-slate-600"
+                        }`}
+                      >
+                        Detailed
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTileViewMode("compact")}
+                        className={`px-2.5 py-1 rounded-md ${
+                          tileViewMode === "compact"
+                            ? "bg-white text-emerald-800 shadow-xs"
+                            : "text-slate-600"
+                        }`}
+                      >
+                        Compact
+                      </button>
+                    </div>
+                  )}
+                  <div className="relative w-full sm:w-64">
+                    <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={mapSearch}
+                      onChange={(e) => setMapSearch(e.target.value)}
+                      placeholder="Highlight Seat #, Name or ITS..."
+                      className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -759,11 +892,43 @@ export default function AdminPhase3SeatingPage() {
                             {inspectedAttendee.age} &bull; Rule:{" "}
                             {inspectedAttendee.recommended_rule})
                           </div>
+                        ) : inspectedCompanion ? (
+                          <div>
+                            <strong>{inspectedCompanion.full_name || inspectedCompanion.label}</strong>{" "}
+                            <span className="text-orange-300">(Adjacent +Child Hold)</span>
+                            {inspectedCompanionGuardian && (
+                              <>
+                                {" "}
+                                &bull; Guardian:{" "}
+                                <strong>{inspectedCompanionGuardian.name}</strong> (ITS:{" "}
+                                {inspectedCompanionGuardian.its_number} &bull; HOF:{" "}
+                                {inspectedCompanionGuardian.hof_id})
+                              </>
+                            )}
+                          </div>
                         ) : (
                           <div className="text-slate-300">Open seat</div>
                         )}
                       </div>
                       <div className="flex items-center gap-2">
+                        {inspectedCompanion && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              runAction(
+                                {
+                                  action: "release_companion",
+                                  seat_id: inspectedMeta.seat.id,
+                                },
+                                `Released child hold on seat ${inspectedMeta.seat.seat_number}.`
+                              )
+                            }
+                            className="px-2.5 py-1 rounded bg-orange-500 hover:bg-orange-400 text-slate-950 font-bold flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <RotateCcw className="w-3 h-3" /> Release Child Hold
+                          </button>
+                        )}
                         {inspectedAttendee && (
                           <>
                             <button
@@ -820,14 +985,48 @@ export default function AdminPhase3SeatingPage() {
                           rowMap.get(s.grid_y)!.push(s);
                         }
                         const q = mapSearch.trim().toLowerCase();
+                        const zoneSeats = (zone.seats || []).filter(
+                          (s) => s.seat_type !== "aisle" && s.seat_type !== "blocked"
+                        );
+                        const zoneAssigned = zoneSeats.filter(
+                          (s) =>
+                            attendeeBySeatId.has(s.id) ||
+                            companionBySeatId.has(s.id)
+                        ).length;
+                        const pickedAtt = selectedUnassignedIts
+                          ? unassignedAttendees.find(
+                              (a) => a.its_number === selectedUnassignedIts
+                            )
+                          : null;
+                        const isTargetZone = Boolean(
+                          pickedAtt &&
+                            ((pickedAtt.recommended_zone_steps || []).some((st) =>
+                              zone.zone_name
+                                .toLowerCase()
+                                .includes(st.zone_name.toLowerCase())
+                            ) ||
+                              (pickedAtt.recommended_zone_name &&
+                                zone.zone_name
+                                  .toLowerCase()
+                                  .includes(
+                                    pickedAtt.recommended_zone_name.toLowerCase()
+                                  )))
+                        );
                         return (
                           <div
                             key={zone.id}
-                            className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2"
+                            className={`p-3 rounded-xl border space-y-2 ${
+                              isTargetZone
+                                ? "border-emerald-500 bg-emerald-50/40 ring-2 ring-emerald-400/30"
+                                : "border-slate-200 bg-slate-50/70"
+                            }`}
                           >
-                            <div className="flex items-center justify-between text-xs font-bold text-slate-800">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-800">
                               <span>
                                 {zone.floor_name || "Floor"} &mdash; {zone.zone_name}
+                              </span>
+                              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700">
+                                {zoneAssigned} / {zoneSeats.length} seated
                               </span>
                             </div>
                             <div className="space-y-1">
@@ -841,11 +1040,15 @@ export default function AdminPhase3SeatingPage() {
                                     {rSeats
                                       .sort((a, b) => a.grid_x - b.grid_x)
                                       .map((seat) => {
+                                        const tileSizeClass =
+                                          tileViewMode === "detailed"
+                                            ? "w-[108px] h-[58px]"
+                                            : "w-[78px] h-[48px]";
                                         if (seat.seat_type === "aisle") {
                                           return (
                                             <div
                                               key={seat.id}
-                                              className="w-[46px] h-[46px] shrink-0"
+                                              className={`${tileSizeClass} shrink-0`}
                                             />
                                           );
                                         }
@@ -853,10 +1056,49 @@ export default function AdminPhase3SeatingPage() {
                                           return (
                                             <div
                                               key={seat.id}
-                                              className="w-[46px] h-[46px] rounded-lg bg-slate-700 text-slate-300 text-[9px] flex items-center justify-center shrink-0"
+                                              className={`${tileSizeClass} rounded-lg bg-slate-700 text-slate-300 text-[9px] flex items-center justify-center shrink-0`}
                                             >
                                               BLK
                                             </div>
+                                          );
+                                        }
+                                        const comp = companionBySeatId.get(seat.id);
+                                        if (comp) {
+                                          const parts = comp.label.trim().split(/\s+/);
+                                          const compLast =
+                                            parts.length > 1 ? parts[parts.length - 1] : "";
+                                          const compFirstMid =
+                                            parts.length > 1
+                                              ? parts.slice(0, -1).join(" ")
+                                              : comp.label;
+                                          return (
+                                            <button
+                                              key={seat.id}
+                                              type="button"
+                                              onClick={() => setInspectedSeatId(seat.id)}
+                                              title={`Seat ${seat.seat_number} — ${comp.label} (Adjacent +Child Hold — Click to inspect or release)`}
+                                              className={`${tileSizeClass} px-1 rounded-lg border border-orange-400 bg-orange-100 hover:bg-orange-200 text-orange-950 text-[10px] font-bold flex flex-col items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                                                inspectedSeatId === seat.id
+                                                  ? "ring-2 ring-orange-600"
+                                                  : ""
+                                              }`}
+                                            >
+                                              <span>{seat.seat_number}</span>
+                                              {tileViewMode === "detailed" && compLast ? (
+                                                <>
+                                                  <span className="text-[9px] text-orange-800 leading-tight truncate w-full text-center">
+                                                    {compFirstMid}
+                                                  </span>
+                                                  <span className="text-[9px] text-orange-900 leading-tight truncate w-full text-center">
+                                                    {compLast}
+                                                  </span>
+                                                </>
+                                              ) : (
+                                                <span className="text-[9px] text-orange-800 leading-tight truncate w-full text-center">
+                                                  {comp.label}
+                                                </span>
+                                              )}
+                                            </button>
                                           );
                                         }
                                         const occ = attendeeBySeatId.get(seat.id);
@@ -912,7 +1154,7 @@ export default function AdminPhase3SeatingPage() {
                                                 ? `Seat ${seat.seat_number} — ${occ.name} (ITS: ${occ.its_number}, Rule: ${occ.recommended_rule})`
                                                 : `Seat ${seat.seat_number} (${seat.seat_type}) — Click or Drop to assign`
                                             }
-                                            className={`w-[46px] h-[46px] rounded-lg border text-[10px] font-bold flex flex-col items-center justify-center shrink-0 relative transition-all ${seatTypeColor(
+                                            className={`${tileSizeClass} px-1 rounded-lg border text-[10px] font-bold flex flex-col items-center justify-center shrink-0 relative transition-all ${seatTypeColor(
                                               seat,
                                               Boolean(occ),
                                               isHighlighted
@@ -923,11 +1165,38 @@ export default function AdminPhase3SeatingPage() {
                                             }`}
                                           >
                                             <span>{seat.seat_number}</span>
-                                            {occ && (
-                                              <span className="text-[9px] text-amber-200 leading-none">
-                                                {occ.initials}
-                                              </span>
-                                            )}
+                                            {occ &&
+                                              (tileViewMode === "detailed" ? (
+                                                <>
+                                                  <span className="text-[9px] text-amber-200 leading-tight truncate w-full text-center">
+                                                    {[
+                                                      occ.first_name?.[0]
+                                                        ? `${occ.first_name[0].toUpperCase()}.`
+                                                        : "",
+                                                      occ.middle_name || "",
+                                                    ]
+                                                      .filter(Boolean)
+                                                      .join(" ")}
+                                                  </span>
+                                                  <span className="text-[9px] text-amber-100 leading-tight truncate w-full text-center">
+                                                    {occ.last_name}
+                                                  </span>
+                                                </>
+                                              ) : (
+                                                <span className="text-[9px] text-amber-200 leading-tight truncate w-full text-center">
+                                                  {[
+                                                    occ.first_name?.[0]
+                                                      ? `${occ.first_name[0].toUpperCase()}.`
+                                                      : "",
+                                                    occ.middle_name?.[0]
+                                                      ? `${occ.middle_name[0].toUpperCase()}.`
+                                                      : "",
+                                                    occ.last_name || "",
+                                                  ]
+                                                    .filter(Boolean)
+                                                    .join(" ")}
+                                                </span>
+                                              ))}
                                             {occ?.seat_pinned && (
                                               <Pin className="w-2.5 h-2.5 text-amber-300 absolute top-0.5 right-0.5" />
                                             )}
@@ -952,7 +1221,7 @@ export default function AdminPhase3SeatingPage() {
               )}
             </div>
 
-            {/* Right Panel (~30% Sticky): Unassigned Members */}
+            {/* Right Panel (~25% Sticky on xl): Unassigned Members */}
             <div
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
@@ -960,7 +1229,7 @@ export default function AdminPhase3SeatingPage() {
                 const its = e.dataTransfer.getData("text/plain");
                 if (its) handleUnassignSeat(its);
               }}
-              className="lg:col-span-4 lg:sticky lg:top-4 bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-3"
+              className="lg:col-span-4 xl:col-span-3 lg:sticky lg:top-4 bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-3"
             >
               <div>
                 <h2 className="font-bold text-slate-900 text-sm">
@@ -1009,14 +1278,187 @@ export default function AdminPhase3SeatingPage() {
                     {cat} ({cnt})
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={() => setCategoryFilter("GUEST")}
+                  className={`px-2 py-1 rounded-full text-[11px] font-semibold border ${
+                    categoryFilter === "GUEST"
+                      ? "bg-amber-600 text-white border-amber-600"
+                      : "bg-amber-50 text-amber-900 border-amber-200"
+                  }`}
+                >
+                  Guest ({unassignedAttendees.filter((a) => a.guest).length})
+                </button>
               </div>
 
-              <div className="space-y-2 max-h-[500px] overflow-y-auto pr-1">
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5 text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setUnassignedViewMode("grouped")}
+                    className={`px-2 py-0.5 rounded ${
+                      unassignedViewMode === "grouped"
+                        ? "bg-white text-emerald-800 shadow-xs"
+                        : "text-slate-600"
+                    }`}
+                  >
+                    Grouped
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUnassignedViewMode("flat")}
+                    className={`px-2 py-0.5 rounded ${
+                      unassignedViewMode === "flat"
+                        ? "bg-white text-emerald-800 shadow-xs"
+                        : "text-slate-600"
+                    }`}
+                  >
+                    Flat List
+                  </button>
+                </div>
+                <select
+                  aria-label="Sort unassigned members"
+                  value={unassignedSort}
+                  onChange={(e) =>
+                    setUnassignedSort(
+                      e.target.value as "age_desc" | "hof_id" | "name"
+                    )
+                  }
+                  className="px-2 py-1 text-[11px] border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="age_desc">Sort: Age Desc</option>
+                  <option value="hof_id">Sort: HOF ID</option>
+                  <option value="name">Sort: Name</option>
+                </select>
+              </div>
+
+              <div className="space-y-2 max-h-[540px] overflow-y-auto pr-1">
                 {filteredUnassigned.length === 0 ? (
                   <div className="p-4 text-center text-xs text-slate-600 flex flex-col items-center gap-1">
                     <CheckCircle2 className="w-5 h-5 text-emerald-600" />
                     <span>No unassigned members match.</span>
                   </div>
+                ) : unassignedViewMode === "grouped" ? (
+                  groupedUnassigned.map((grp) => {
+                    const isCollapsed = collapsedGroups.has(grp.ruleName);
+                    return (
+                      <div
+                        key={grp.ruleName}
+                        className="rounded-xl border border-slate-200 bg-slate-50/50 overflow-hidden"
+                      >
+                        <div className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-100/80 border-b border-slate-200">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCollapsedGroups((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(grp.ruleName)) {
+                                  next.delete(grp.ruleName);
+                                } else {
+                                  next.add(grp.ruleName);
+                                }
+                                return next;
+                              });
+                            }}
+                            className="text-left flex-1 min-w-0"
+                          >
+                            <div className="text-xs font-bold text-slate-900 truncate">
+                              {grp.ruleName} ({grp.members.length}
+                              {grp.extraChildSeats > 0
+                                ? ` + ${grp.extraChildSeats} child`
+                                : ""}
+                              )
+                            </div>
+                            <div className="text-[10px] text-slate-600 truncate">
+                              {grp.targetZones}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              runAction(
+                                {
+                                  action: "generate_proposal",
+                                  dry_run: false,
+                                  target_rule_name: grp.ruleName,
+                                },
+                                `Auto-assigned ${grp.ruleName} group.`
+                              )
+                            }
+                            className="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[10px] font-semibold shrink-0 disabled:opacity-50"
+                          >
+                            Auto-Assign
+                          </button>
+                        </div>
+                        {!isCollapsed && (
+                          <div className="p-2 space-y-1.5">
+                            {grp.members.map((a) => {
+                              const isPicked =
+                                selectedUnassignedIts === a.its_number;
+                              return (
+                                <div
+                                  key={a.its_number}
+                                  draggable
+                                  onDragStart={(e) =>
+                                    e.dataTransfer.setData(
+                                      "text/plain",
+                                      a.its_number
+                                    )
+                                  }
+                                  onClick={() =>
+                                    setSelectedUnassignedIts(
+                                      isPicked ? null : a.its_number
+                                    )
+                                  }
+                                  className={`p-2 rounded-lg border text-xs cursor-grab active:cursor-grabbing transition-all ${
+                                    isPicked
+                                      ? "border-emerald-700 bg-emerald-50 ring-2 ring-emerald-600/30"
+                                      : "border-slate-200 bg-white hover:border-slate-300"
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-bold text-slate-900">
+                                      {a.name}
+                                    </span>
+                                    <span className="text-[11px] font-semibold text-slate-600">
+                                      Age {a.age}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-600">
+                                    ITS: {a.its_number} &bull; HOF: {a.hof_id}
+                                    {a.title ? ` • ${a.title}` : ""}
+                                  </div>
+                                  <div className="mt-1 flex flex-wrap items-center gap-1">
+                                    {a.chair && (
+                                      <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 text-[10px] font-semibold">
+                                        Chair
+                                      </span>
+                                    )}
+                                    {(a.adjacent_child_seats_needed ?? 0) > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded bg-orange-100 text-orange-900 text-[10px] font-semibold">
+                                        +{a.adjacent_child_seats_needed} child seat(s)
+                                      </span>
+                                    )}
+                                    {a.hof_riba && (
+                                      <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-900 text-[10px] font-semibold">
+                                        Riba
+                                      </span>
+                                    )}
+                                    {a.guest && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-semibold">
+                                        Guest
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
                 ) : (
                   filteredUnassigned.map((a) => {
                     const isPicked = selectedUnassignedIts === a.its_number;
@@ -1056,6 +1498,11 @@ export default function AdminPhase3SeatingPage() {
                           {a.chair && (
                             <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 text-[10px] font-semibold">
                               Chair
+                            </span>
+                          )}
+                          {a.guest && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-semibold">
+                              Guest
                             </span>
                           )}
                         </div>

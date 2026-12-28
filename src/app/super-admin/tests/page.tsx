@@ -317,8 +317,8 @@ export default function SuperAdminTestsPage() {
               </span>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <div className="md:col-span-3">
+            <div className="space-y-3">
+              <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Target Test Sherullah Event
                 </label>
@@ -338,6 +338,8 @@ export default function SuperAdminTestsPage() {
                   )}
                 </select>
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -391,6 +393,9 @@ export default function SuperAdminTestsPage() {
                   className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
                 />
               </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Chair % (within each bucket)
@@ -416,6 +421,7 @@ export default function SuperAdminTestsPage() {
                   onChange={(e) => setSimGuestPct(Number(e.target.value) || 0)}
                   className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs"
                 />
+              </div>
               </div>
             </div>
 
@@ -494,13 +500,14 @@ export default function SuperAdminTestsPage() {
                     </strong>
                   </span>
                   <span>
-                    Phase 2 Quota Preview:{" "}
+                    Phase 2 Quota Preview (Ref.):{" "}
                     <strong>
-                      Daily {simResult.quotaPreview.dailyQuota} / Weekend{" "}
-                      {simResult.quotaPreview.weekendQuota}
+                      Daily Quota {simResult.quotaPreview.dailyQuota} / Non-Daily
+                      Quota {simResult.quotaPreview.weekendQuota}
                     </strong>{" "}
-                    ({simResult.quotaPreview.jaaliSeatsPerDay} Jaali seats/day
-                    &times; {simResult.quotaPreview.nonLqDays} non-LQ days)
+                    ({simResult.quotaPreview.jaaliSeatsPerDay} net Jaali seats/day
+                    &times; {simResult.quotaPreview.nonLqDays} non-LQ days; each
+                    member&apos;s quota scales by their actual signed-up non-LQ days)
                   </span>
                 </div>
               </div>

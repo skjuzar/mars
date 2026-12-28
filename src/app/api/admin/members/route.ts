@@ -82,12 +82,26 @@ export async function PATCH(request: NextRequest) {
   const { error } = await admin
     .from("member_profiles")
     .update({
+      hof_id:
+        body.hof_id !== undefined
+          ? String(body.hof_id || "").trim() || undefined
+          : undefined,
+      title:
+        body.title !== undefined
+          ? String(body.title || "").trim() || null
+          : undefined,
       first_name: body.first_name,
       last_name: body.last_name,
       yob: body.yob ? Number(body.yob) : undefined,
       chair: body.chair,
       guest: body.guest,
       is_vip: body.is_vip,
+      riba:
+        body.riba !== undefined
+          ? String(body.riba || "").trim().toUpperCase() === "Y"
+            ? "Y"
+            : null
+          : undefined,
       org: body.org,
       city: body.city,
       role: body.role,

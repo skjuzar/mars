@@ -48,7 +48,7 @@ export async function POST(request: NextRequest) {
   const apiKey = String(body.api_key || "").trim();
   const metadata = body.metadata || {};
 
-  if (!["brevo", "resend", "radar", "jotform"].includes(providerName)) {
+  if (!["brevo", "resend", "radar", "jotform", "cloudmersive"].includes(providerName)) {
     return NextResponse.json({ error: "Invalid provider name" }, { status: 400 });
   }
 

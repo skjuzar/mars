@@ -5,7 +5,7 @@ import { KeyRound, Save, ShieldCheck } from "lucide-react";
 import { PortalShell } from "@/components/PortalShell";
 
 interface KeyRow {
-  provider_name: "brevo" | "resend" | "radar" | "jotform";
+  provider_name: "brevo" | "resend" | "radar" | "jotform" | "cloudmersive";
   masked_key: string;
   metadata: Record<string, string>;
   updated_by?: string;
@@ -13,7 +13,7 @@ interface KeyRow {
 }
 
 const PROVIDERS: Array<{
-  id: "brevo" | "resend" | "radar" | "jotform";
+  id: "brevo" | "resend" | "radar" | "jotform" | "cloudmersive";
   label: string;
   desc: string;
   metaHint: string;
@@ -42,13 +42,19 @@ const PROVIDERS: Array<{
     desc: "Automatically submits Raza forms after event sign-up.",
     metaHint: '{"itsFieldId": "3", "nameFieldId": "4", "emailFieldId": "5"}',
   },
+  {
+    id: "cloudmersive",
+    label: "Cloudmersive (Excel Import Antivirus Scan)",
+    desc: "Scans uploaded Excel files in-memory for viruses & embedded macros before parsing.",
+    metaHint: "{}",
+  },
 ];
 
 export default function SuperAdminApiKeysPage() {
   const [keys, setKeys] = useState<KeyRow[]>([]);
-  const [provider, setProvider] = useState<"brevo" | "resend" | "radar" | "jotform">(
-    "radar"
-  );
+  const [provider, setProvider] = useState<
+    "brevo" | "resend" | "radar" | "jotform" | "cloudmersive"
+  >("radar");
   const [apiKey, setApiKey] = useState("");
   const [metadataJson, setMetadataJson] = useState("{}");
   const [msg, setMsg] = useState<string | null>(null);
@@ -63,8 +69,13 @@ export default function SuperAdminApiKeysPage() {
   const [sherullahReservedJaali, setSherullahReservedJaali] = useState(1);
   const [sherullahWaitlistCapPct, setSherullahWaitlistCapPct] = useState(25);
   const [sherullahEditLockoutHours, setSherullahEditLockoutHours] = useState(4);
+  const [sessionIdleTimeoutMinutes, setSessionIdleTimeoutMinutes] = useState(30);
   const [lqChildMinAge, setLqChildMinAge] = useState(7);
   const [lqChildMaxAge, setLqChildMaxAge] = useState(12);
+  const [lqInfantMaxAge, setLqInfantMaxAge] = useState(3);
+  const [importAvScanEnabled, setImportAvScanEnabled] = useState(false);
+  const [importAvFailClosed, setImportAvFailClosed] = useState(true);
+  const [importAvBlockMacros, setImportAvBlockMacros] = useState(true);
   const [savingSetting, setSavingSetting] = useState<string | null>(null);
 
   const loadKeys = () => {
@@ -112,6 +123,15 @@ export default function SuperAdminApiKeysPage() {
           if (typeof d.lq_child_zone_max_age === "number") {
             setLqChildMaxAge(d.lq_child_zone_max_age);
           }
+          if (typeof d.lq_infant_max_age === "number") {
+            setLqInfantMaxAge(d.lq_infant_max_age);
+          }
+          if (typeof d.session_idle_timeout_minutes === "number") {
+            setSessionIdleTimeoutMinutes(d.session_idle_timeout_minutes);
+          }
+          setImportAvScanEnabled(d.import_av_scan_enabled === true);
+          setImportAvFailClosed(d.import_av_fail_closed !== false);
+          setImportAvBlockMacros(d.import_av_block_macros !== false);
         }
       })
       .catch(() => {});
@@ -123,16 +143,34 @@ export default function SuperAdminApiKeysPage() {
   }, []);
 
   const handleToggleSetting = async (
-    setting_key: "show_news_feed_after_signin" | "allow_secondary_contacts",
+    setting_key:
+      | "show_news_feed_after_signin"
+      | "allow_secondary_contacts"
+      | "import_av_scan_enabled"
+      | "import_av_fail_closed"
+      | "import_av_block_macros",
     nextValue: boolean
   ) => {
     setSavingSetting(setting_key);
     setMsg(null);
     if (setting_key === "show_news_feed_after_signin") {
       setShowNewsFeedAfterSignin(nextValue);
-    } else {
+    } else if (setting_key === "allow_secondary_contacts") {
       setAllowSecondaryContacts(nextValue);
+    } else if (setting_key === "import_av_scan_enabled") {
+      setImportAvScanEnabled(nextValue);
+    } else if (setting_key === "import_av_fail_closed") {
+      setImportAvFailClosed(nextValue);
+    } else {
+      setImportAvBlockMacros(nextValue);
     }
+    const labelMap: Record<string, string> = {
+      show_news_feed_after_signin: "News Feed after sign-in",
+      allow_secondary_contacts: "Secondary Email & Phone on Member Profile",
+      import_av_scan_enabled: "Cloudmersive AV Scan for Excel Import",
+      import_av_fail_closed: "Strict Fail-Closed on AV Scan Error",
+      import_av_block_macros: "Cloudmersive Advanced Macro & Script Blocking",
+    };
     try {
       const res = await fetch("/api/settings", {
         method: "POST",
@@ -144,11 +182,7 @@ export default function SuperAdminApiKeysPage() {
         throw new Error(d.error || "Failed to update setting");
       }
       setMsg(
-        `${
-          setting_key === "show_news_feed_after_signin"
-            ? "News Feed after sign-in"
-            : "Secondary Email & Phone on Member Profile"
-        } turned ${nextValue ? "ON" : "OFF"}.`
+        `${labelMap[setting_key] || setting_key} turned ${nextValue ? "ON" : "OFF"}.`
       );
     } catch (err) {
       loadSettings();
@@ -322,6 +356,98 @@ export default function SuperAdminApiKeysPage() {
             <div className="py-3 flex items-center justify-between gap-4">
               <div>
                 <div className="text-sm font-semibold text-slate-900">
+                  Cloudmersive AV Scan for Member Excel Import
+                </div>
+                <p className="text-xs text-slate-500">
+                  When ON, uploaded Excel files are scanned via Cloudmersive before
+                  client-side parsing. Requires a Cloudmersive API key above (or
+                  fail-closed OFF).
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={importAvScanEnabled}
+                disabled={savingSetting === "import_av_scan_enabled"}
+                onClick={() =>
+                  handleToggleSetting("import_av_scan_enabled", !importAvScanEnabled)
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                  importAvScanEnabled ? "bg-emerald-600" : "bg-slate-300"
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                    importAvScanEnabled ? "translate-x-6" : "translate-x-1"
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="py-3 flex items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-semibold text-slate-900">
+                  Excel Import AV: Strict Fail-Closed
+                </div>
+                <p className="text-xs text-slate-500">
+                  When ON (recommended), blocks uploads if AV Scan is enabled and the
+                  Cloudmersive key is missing or unreachable. When OFF, logs a warning
+                  and falls back to Stage 1 local validation.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={importAvFailClosed}
+                disabled={savingSetting === "import_av_fail_closed"}
+                onClick={() =>
+                  handleToggleSetting("import_av_fail_closed", !importAvFailClosed)
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                  importAvFailClosed ? "bg-emerald-600" : "bg-slate-300"
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                    importAvFailClosed ? "translate-x-6" : "translate-x-1"
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="py-3 flex items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-semibold text-slate-900">
+                  Excel Import AV: Block Macros &amp; Scripts (Advanced Scan)
+                </div>
+                <p className="text-xs text-slate-500">
+                  Uses Cloudmersive Advanced Scan to reject embedded Office macros,
+                  scripts, and executables alongside virus signatures.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={importAvBlockMacros}
+                disabled={savingSetting === "import_av_block_macros"}
+                onClick={() =>
+                  handleToggleSetting("import_av_block_macros", !importAvBlockMacros)
+                }
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                  importAvBlockMacros ? "bg-emerald-600" : "bg-slate-300"
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                    importAvBlockMacros ? "translate-x-6" : "translate-x-1"
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="py-3 flex items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-semibold text-slate-900">
                   News Feed after Sign-In
                 </div>
                 <p className="text-xs text-slate-500">
@@ -430,6 +556,68 @@ export default function SuperAdminApiKeysPage() {
                     } catch (err) {
                       setMsg(
                         err instanceof Error ? err.message : "Failed to save age"
+                      );
+                    } finally {
+                      setSavingSetting(null);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+
+            <div className="py-3 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-semibold text-slate-900">
+                  User Idle Session Timeout (Minutes)
+                </div>
+                <p className="text-xs text-slate-500">
+                  Automatically signs out inactive users after this many minutes
+                  with a 60-second warning countdown. Set to 0 to disable.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0}
+                  value={sessionIdleTimeoutMinutes}
+                  onChange={(e) =>
+                    setSessionIdleTimeoutMinutes(
+                      Math.max(0, Math.floor(Number(e.target.value) || 0))
+                    )
+                  }
+                  className="w-20 px-2.5 py-1.5 text-sm border border-slate-300 rounded-lg"
+                />
+                <button
+                  type="button"
+                  disabled={savingSetting === "session_idle_timeout_minutes"}
+                  onClick={async () => {
+                    setSavingSetting("session_idle_timeout_minutes");
+                    setMsg(null);
+                    try {
+                      const res = await fetch("/api/settings", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          setting_key: "session_idle_timeout_minutes",
+                          setting_value: sessionIdleTimeoutMinutes,
+                        }),
+                      });
+                      const d = await res.json();
+                      if (!res.ok)
+                        throw new Error(d.error || "Failed to save timeout");
+                      setMsg(
+                        sessionIdleTimeoutMinutes === 0
+                          ? "Idle session timeout disabled."
+                          : `Idle session timeout saved (${sessionIdleTimeoutMinutes} minutes).`
+                      );
+                    } catch (err) {
+                      setMsg(
+                        err instanceof Error
+                          ? err.message
+                          : "Failed to save timeout"
                       );
                     } finally {
                       setSavingSetting(null);
@@ -823,6 +1011,61 @@ export default function SuperAdminApiKeysPage() {
                       ]);
                       setMsg(
                         `Phase 3 Child Zone age range saved (${lqChildMinAge}–${lqChildMaxAge}).`
+                      );
+                    } finally {
+                      setSavingSetting(null);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 text-xs pt-3 border-t border-slate-100">
+              <div>
+                <div className="font-semibold text-slate-800">
+                  Phase 3 (Lailat-ul Qadr): +Child Adjacent Seat Age Threshold
+                </div>
+                <div className="text-slate-600">
+                  Children 0–Infant Max Age share 1 adjacent seat per 2 children;
+                  children above Infant Max Age up to Young Child Max Age (
+                  {jaaliChildMaxAge}) get 1 adjacent seat each next to their +Child
+                  guardian.
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1 text-slate-700 font-medium">
+                  <span>Infant Max Age (0–N: 1 seat/2)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={6}
+                    value={lqInfantMaxAge}
+                    onChange={(e) =>
+                      setLqInfantMaxAge(Math.max(0, Number(e.target.value) || 0))
+                    }
+                    className="w-14 px-2 py-1 text-xs border border-slate-300 rounded-lg text-center"
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={savingSetting === "lq_infant_age"}
+                  onClick={async () => {
+                    setSavingSetting("lq_infant_age");
+                    setMsg(null);
+                    try {
+                      await fetch("/api/settings", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          setting_key: "lq_infant_max_age",
+                          setting_value: lqInfantMaxAge,
+                        }),
+                      });
+                      setMsg(
+                        `Phase 3 +Child Infant Max Age saved (0–${lqInfantMaxAge}: 1 seat per 2 children).`
                       );
                     } finally {
                       setSavingSetting(null);

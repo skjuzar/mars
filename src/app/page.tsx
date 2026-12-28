@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
 import { KeyRound, LogIn, Mail, Shield, UserPlus } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { AppHeader } from "@/components/HeaderWidget";
@@ -11,11 +10,18 @@ import { emailSchema } from "@/lib/validation";
 type AuthMode = "signin" | "signup" | "forgot";
 
 export default function LandingPage() {
-  const router = useRouter();
   const [mode, setMode] = useState<AuthMode>("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [itsNumber, setItsNumber] = useState("");
+  const [isGuestMode, setIsGuestMode] = useState(false);
+  const [guestFirstName, setGuestFirstName] = useState("");
+  const [guestMiddleName, setGuestMiddleName] = useState("");
+  const [guestLastName, setGuestLastName] = useState("");
+  const [guestHofId, setGuestHofId] = useState("");
+  const [guestPhone, setGuestPhone] = useState("");
+  const [guestYob, setGuestYob] = useState("");
+  const [guestChair, setGuestChair] = useState(false);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<{ type: "error" | "success"; text: string } | null>(
     null
@@ -41,8 +47,7 @@ export default function LandingPage() {
           password,
         });
         if (error) throw error;
-        router.push("/dashboard");
-        router.refresh();
+        window.location.assign("/dashboard");
       } else if (mode === "signup") {
         const res = await fetch("/api/auth/signup", {
           method: "POST",
@@ -51,11 +56,36 @@ export default function LandingPage() {
             email: parsedEmail.data,
             password,
             itsNumber: itsNumber.trim() || undefined,
+            ...(isGuestMode
+              ? {
+                  isGuest: true,
+                  first_name: guestFirstName.trim(),
+                  middle_name: guestMiddleName.trim(),
+                  last_name: guestLastName.trim(),
+                  hof_id: guestHofId.trim(),
+                  phone: guestPhone.trim(),
+                  yob: Number(guestYob),
+                  chair: guestChair,
+                }
+              : {}),
           }),
         });
         const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Sign-up failed");
+        if (!res.ok) {
+          if (data.code === "GUEST_REGISTRATION_REQUIRED") {
+            setIsGuestMode(true);
+          }
+          throw new Error(data.error || "Sign-up failed");
+        }
         setMessage({ type: "success", text: data.message });
+        setIsGuestMode(false);
+        setGuestFirstName("");
+        setGuestMiddleName("");
+        setGuestLastName("");
+        setGuestHofId("");
+        setGuestPhone("");
+        setGuestYob("");
+        setGuestChair(false);
         setMode("signin");
       } else if (mode === "forgot") {
         const { error } = await supabase.auth.resetPasswordForEmail(parsedEmail.data, {
@@ -230,17 +260,146 @@ export default function LandingPage() {
                   </div>
 
                   {mode === "signup" && (
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        ITS Number (Optional if email is on file)
-                      </label>
-                      <input
-                        type="text"
-                        value={itsNumber}
-                        onChange={(e) => setItsNumber(e.target.value)}
-                        placeholder="8-digit ITS Number"
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
-                      />
+                    <div className="space-y-3">
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-xs font-semibold text-slate-700">
+                            {isGuestMode
+                              ? "ITS Number *"
+                              : "ITS Number (Optional if email is on file)"}
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsGuestMode((prev) => !prev);
+                              setMessage(null);
+                            }}
+                            className="text-[11px] font-semibold text-emerald-700 hover:underline"
+                          >
+                            {isGuestMode ? "Standard Member Sign-Up" : "New Guest? Register here"}
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          required={isGuestMode}
+                          value={itsNumber}
+                          onChange={(e) => setItsNumber(e.target.value)}
+                          placeholder="8-digit ITS Number"
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                        />
+                      </div>
+
+                      {isGuestMode && (
+                        <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-bold text-amber-950">
+                              Guest Registration Details
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-amber-200 text-amber-950 text-[10px] font-bold">
+                              Guest: Y (Locked)
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 mb-0.5">
+                                First Name *
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                value={guestFirstName}
+                                onChange={(e) => setGuestFirstName(e.target.value)}
+                                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 mb-0.5">
+                                Middle Name *
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                value={guestMiddleName}
+                                onChange={(e) => setGuestMiddleName(e.target.value)}
+                                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 mb-0.5">
+                                Last Name *
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                value={guestLastName}
+                                onChange={(e) => setGuestLastName(e.target.value)}
+                                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                              />
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 mb-0.5">
+                                HOF ID *
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                value={guestHofId}
+                                onChange={(e) => setGuestHofId(e.target.value)}
+                                placeholder="HOF ITS #"
+                                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 mb-0.5">
+                                Phone *
+                              </label>
+                              <input
+                                type="tel"
+                                required
+                                value={guestPhone}
+                                onChange={(e) => setGuestPhone(e.target.value)}
+                                placeholder="(512) 555-1234"
+                                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 mb-0.5">
+                                YOB *
+                              </label>
+                              <input
+                                type="number"
+                                required
+                                min={1900}
+                                max={2100}
+                                value={guestYob}
+                                onChange={(e) => setGuestYob(e.target.value)}
+                                placeholder="e.g. 1988"
+                                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                              />
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
+                            <label className="flex items-center gap-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={guestChair}
+                                onChange={(e) => setGuestChair(e.target.checked)}
+                              />
+                              <span className="font-semibold text-slate-700">
+                                Chair Required
+                              </span>
+                            </label>
+                            <label className="flex items-center gap-2 opacity-75 cursor-not-allowed">
+                              <input type="checkbox" checked readOnly disabled />
+                              <span className="font-semibold text-slate-700">
+                                Guest (Y)
+                              </span>
+                            </label>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
 

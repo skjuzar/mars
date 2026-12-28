@@ -1,0 +1,14 @@
+-- 032: Guest Self-Registration in Pending Sign-Ups (Super Admin Approval)
+
+ALTER TABLE pending_signups
+  DROP CONSTRAINT IF EXISTS pending_signups_its_number_fkey;
+
+ALTER TABLE pending_signups
+  ADD COLUMN IF NOT EXISTS is_guest BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS first_name TEXT,
+  ADD COLUMN IF NOT EXISTS middle_name TEXT,
+  ADD COLUMN IF NOT EXISTS last_name TEXT,
+  ADD COLUMN IF NOT EXISTS hof_id TEXT,
+  ADD COLUMN IF NOT EXISTS phone TEXT,
+  ADD COLUMN IF NOT EXISTS yob INTEGER,
+  ADD COLUMN IF NOT EXISTS chair BOOLEAN NOT NULL DEFAULT FALSE;

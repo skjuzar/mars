@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedContext } from "@/lib/auth-helper";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { logAuditEvent } from "@/lib/audit";
 import { formatDualDate } from "@/lib/hijri";
 import { sendTransactionalEmail } from "@/lib/email";
 import {
@@ -147,7 +148,11 @@ export async function POST(request: NextRequest) {
     .insert({
       title: body.title,
       description: body.description || null,
-      event_type: body.event_type === "sherullah" ? "sherullah" : "standard",
+      event_type: ["standard", "sherullah", "jaman_serving", "masjid_cleaning"].includes(
+        String(body.event_type)
+      )
+        ? String(body.event_type)
+        : "standard",
       allow_multi_day: Boolean(body.allow_multi_day),
       allow_other_location: Boolean(body.allow_other_location),
       default_location: body.default_location || null,
@@ -514,7 +519,19 @@ export async function DELETE(request: NextRequest) {
   if (!id) return NextResponse.json({ error: "Missing id" }, { status: 400 });
 
   const admin = createAdminClient();
+  const { data: ev } = await admin
+    .from("events")
+    .select("title")
+    .eq("id", id)
+    .maybeSingle();
   const { error } = await admin.from("events").delete().eq("id", id);
   if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+  await logAuditEvent(admin, {
+    actorEmail: ctx.user.email || "unknown",
+    action: "delete_event",
+    targetType: "event",
+    targetId: id,
+    details: { title: ev?.title || null },
+  });
   return NextResponse.json({ success: true });
 }

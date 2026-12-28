@@ -85,11 +85,17 @@ export interface EmailTemplate {
 
 export type SherullahPhase = "phase_1" | "phase_2" | "phase_3";
 
+export type EventType =
+  | "standard"
+  | "sherullah"
+  | "jaman_serving"
+  | "masjid_cleaning";
+
 export interface EventRecord {
   id: string;
   title: string;
   description: string | null;
-  event_type: "standard" | "sherullah";
+  event_type: EventType;
   allow_multi_day: boolean;
   allow_other_location: boolean;
   default_location: string | null;
@@ -271,16 +277,46 @@ export interface EventSignup {
   seat?: Pick<Seat, "id" | "row_label" | "seat_number">;
 }
 
+export type ZoneFillDirection = "col_down_ltr" | "row_ltr" | "col_down_rtl";
+
+export interface ZoneStep {
+  zone_name: string;
+  fill_direction?: ZoneFillDirection;
+  seat_type?: string;
+}
+
 export interface Phase3SeatingRule {
   id: string;
   rule_name: string;
   priority_no: number;
-  condition_type: "vip" | "chair" | "plus_child" | "age_range" | "title" | "custom";
+  condition_type:
+    | "vip"
+    | "chair"
+    | "chair_age_gte"
+    | "plus_child"
+    | "age_range"
+    | "title"
+    | "hof_riba"
+    | "general_age_gte"
+    | "general"
+    | "custom";
   condition_config: Record<string, unknown>;
   target_seat_type: "vip" | "chair" | "plus_child" | "child" | "general" | null;
   target_zone_name: string | null;
+  zone_steps?: ZoneStep[];
+  sort_order?: string;
   is_active: boolean;
   created_at?: string;
+}
+
+export interface LqCompanionSeat {
+  id: string;
+  event_id: string;
+  slot_id: string;
+  guardian_its_number: string;
+  seat_id: string;
+  label: string;
+  full_name?: string;
 }
 
 export interface NewsArticle {

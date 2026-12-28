@@ -1,146 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
-import * as XLSX from "xlsx";
 import { getAuthenticatedContext } from "@/lib/auth-helper";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { emailSchema, normalizePhone, phoneSchema } from "@/lib/validation";
-
-function cleanStr(val: unknown): string | null {
-  if (val === undefined || val === null) return null;
-  const s = String(val).trim();
-  if (!s || s === "NaN" || s === "#N/A" || s === "#REF!" || s === "null") {
-    return null;
-  }
-  return s;
-}
-
-function cleanUpper(val: unknown): string | null {
-  const s = cleanStr(val);
-  return s ? s.toUpperCase() : null;
-}
-
-function parseBool(val: unknown): boolean {
-  const s = cleanUpper(val);
-  return s === "Y" || s === "YES" || s === "TRUE" || s === "1";
-}
-
-interface ParsedExcelMember {
-  its_number: string;
-  profilePayload: Record<string, unknown>;
-  primaryEmail: string | null;
-  secondaryEmails: string[];
-  defaultPhone: string | null;
-}
-
-function parseExcelBuffer(buf: Buffer): {
-  parsed: ParsedExcelMember[];
-  skippedRows: number;
-} {
-  const workbook = XLSX.read(buf, { type: "buffer" });
-  const sheetName = workbook.SheetNames.includes("onlinemain")
-    ? "onlinemain"
-    : workbook.SheetNames[0];
-  const sheet = workbook.Sheets[sheetName];
-  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
-    defval: null,
-  });
-
-  const parsed: ParsedExcelMember[] = [];
-  let skippedRows = 0;
-
-  for (const raw of rawRows) {
-    const row: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(raw)) {
-      if (!key.startsWith("XXXX-")) {
-        row[key.trim()] = val;
-      }
-    }
-
-    const itsNumber = cleanStr(row["ITS Number"] ?? row["ITS#"]);
-    const firstName = cleanStr(row["First Name"]);
-    const lastName = cleanStr(row["LastName"] ?? row["Last Name"]);
-
-    if (!itsNumber || !firstName || !lastName) {
-      skippedRows += 1;
-      continue;
-    }
-
-    const hofId = cleanStr(row["HOFIDs"] ?? row["HOF ID"]) || itsNumber;
-    const yobRaw = Number(row["YOB"]);
-    const yob =
-      !Number.isNaN(yobRaw) && yobRaw >= 1900 && yobRaw <= 2100 ? yobRaw : 2000;
-
-    const streetName = cleanStr(row["Street Name"]);
-    const aptUnitNo = cleanStr(row["Apt/Unit No"]);
-    const cityVal = cleanStr(row["City"]);
-    const stateVal = cleanStr(row["State"]);
-    const zipVal = cleanStr(row["Zip Code"]);
-
-    const profilePayload: Record<string, unknown> = {
-      its_number: itsNumber,
-      hof_id: hofId,
-      title: cleanStr(row["Title"]),
-      first_name: firstName,
-      middle_name: cleanStr(row["Middle"]),
-      last_name: lastName,
-      yob,
-      guest: parseBool(row["Guest"]),
-      ...(streetName ? { street_name: streetName } : {}),
-      ...(aptUnitNo ? { apt_unit_no: aptUnitNo } : {}),
-      ...(cityVal ? { city: cityVal } : {}),
-      ...(stateVal ? { state: stateVal } : {}),
-      ...(zipVal ? { zip_code: zipVal } : {}),
-      org: cleanStr(row["Org"]),
-      mdr_no: cleanStr(row["Mdr#"]),
-      mdr_nm: cleanStr(row["MdrNm"]),
-      haafiz: cleanUpper(row["Haafiz"]),
-      prime: cleanUpper(row["Prime"]),
-      chair: parseBool(row["Chair"]),
-      momkid: cleanStr(row["Momkid"]),
-      moms: cleanStr(row["Moms"]),
-      ckng_no: cleanStr(row["Ckng#"]),
-      jaman_group: cleanStr(row["Jaman Group"]),
-      lead: cleanStr(row["Lead"]),
-      masjid_safai: cleanStr(row["Masjid Safai"]),
-      moallima: cleanUpper(row["Moallima"]),
-      roti_comm: cleanUpper(row["Roti Comm"]),
-      riba: cleanStr(row["Riba"]),
-      zakeraat: cleanStr(row["Zakeraat"]),
-      zakeraat_party: cleanStr(row["Zakeraat Party"]),
-      zakeraat_id: cleanStr(row["Zakeraat ID"]),
-      muntasebaat: cleanUpper(row["Muntasebaat"]),
-    };
-
-    const primaryEmails = (cleanStr(row["Email Address"]) || "")
-      .split(/[\n,;]+/)
-      .map((e) => e.trim().toLowerCase())
-      .filter((e) => emailSchema.safeParse(e).success);
-
-    const secEmails = (cleanStr(row["Email2"]) || "")
-      .split(/[\n,;]+/)
-      .map((e) => e.trim().toLowerCase())
-      .filter(
-        (e) => emailSchema.safeParse(e).success && !primaryEmails.includes(e)
-      );
-
-    const phoneRaw = cleanStr(row["Mobile No"]);
-    const defaultPhone =
-      phoneRaw && phoneSchema.safeParse(phoneRaw).success
-        ? normalizePhone(phoneRaw)
-        : null;
-
-    parsed.push({
-      its_number: itsNumber,
-      profilePayload,
-      primaryEmail: primaryEmails[0] || null,
-      secondaryEmails: Array.from(
-        new Set([...primaryEmails.slice(1), ...secEmails])
-      ),
-      defaultPhone,
-    });
-  }
-
-  return { parsed, skippedRows };
-}
+import { logAuditEvent } from "@/lib/audit";
+import {
+  importRowsRequestSchema,
+  parseExcelBytes,
+  validateExcelFileBytes,
+  type ParsedExcelMember,
+} from "@/lib/excel-member-import";
 
 export async function POST(request: NextRequest) {
   const ctx = await getAuthenticatedContext();
@@ -154,7 +21,11 @@ export async function POST(request: NextRequest) {
   const admin = createAdminClient();
   const contentType = request.headers.get("content-type") || "";
 
-  // JSON action: Purge / Initialize Members (Keep Super Admin)
+  let mode = "preview";
+  let parsed: ParsedExcelMember[] = [];
+  let skippedRows = 0;
+
+  // JSON action: Purge / Initialize Members OR Client-side parsed Excel Import
   if (contentType.includes("application/json")) {
     const body = await request.json();
     if (body.action === "purge_initialize") {
@@ -208,6 +79,16 @@ export async function POST(request: NextRequest) {
         if (!delAuthErr) purgedAuthUsers += 1;
       }
 
+      await logAuditEvent(admin, {
+        actorEmail: ctx.user.email || "unknown",
+        action: "purge_members",
+        targetType: "member_profiles",
+        details: {
+          purgedProfiles: purgeItsList.length,
+          purgedAuthUsers,
+        },
+      });
+
       return NextResponse.json({
         success: true,
         purgedProfiles: purgeItsList.length,
@@ -215,22 +96,43 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    return NextResponse.json({ error: "Unknown action" }, { status: 400 });
-  }
+    if (body.action === "excel_import") {
+      const validated = importRowsRequestSchema.safeParse(body);
+      if (!validated.success) {
+        return NextResponse.json(
+          {
+            error: `Invalid import payload: ${validated.error.errors[0]?.message || "Schema validation failed"}`,
+          },
+          { status: 400 }
+        );
+      }
+      mode = validated.data.mode;
+      parsed = validated.data.rows;
+      skippedRows = validated.data.skippedRows;
+    } else {
+      return NextResponse.json({ error: "Unknown action" }, { status: 400 });
+    }
+  } else {
+    // Fallback Multipart Excel Delta Import (with strict byte/macro validation)
+    const formData = await request.formData();
+    const file = formData.get("file");
+    mode = String(formData.get("mode") || "preview");
+    if (!file || !(file instanceof File)) {
+      return NextResponse.json(
+        { error: "Please attach an Excel (.xlsx / .xls) file." },
+        { status: 400 }
+      );
+    }
 
-  // Multipart Excel Delta Import (mode = "preview" | "apply")
-  const formData = await request.formData();
-  const file = formData.get("file");
-  const mode = String(formData.get("mode") || "preview");
-  if (!file || !(file instanceof File)) {
-    return NextResponse.json(
-      { error: "Please attach an Excel (.xlsx) file." },
-      { status: 400 }
-    );
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const fileCheck = validateExcelFileBytes(file.name, bytes);
+    if (!fileCheck.ok) {
+      return NextResponse.json({ error: fileCheck.error }, { status: 400 });
+    }
+    const res = parseExcelBytes(bytes);
+    parsed = res.parsed;
+    skippedRows = res.skippedRows;
   }
-
-  const arrayBuf = await file.arrayBuffer();
-  const { parsed, skippedRows } = parseExcelBuffer(Buffer.from(arrayBuf));
 
   const [{ data: existingProfiles }, { data: existingContacts }] =
     await Promise.all([
@@ -299,7 +201,7 @@ export async function POST(request: NextRequest) {
 
     for (const f of compareFields) {
       const oldV = existing[f] ?? "";
-      const newV = item.profilePayload[f] ?? "";
+      const newV = (item.profilePayload as Record<string, unknown>)[f] ?? "";
       if (String(oldV) !== String(newV)) {
         changes.push({
           field: f,
@@ -454,6 +356,13 @@ export async function POST(request: NextRequest) {
       }
     }
   }
+
+  await logAuditEvent(admin, {
+    actorEmail: ctx.user.email || "unknown",
+    action: "delta_import_members",
+    targetType: "member_profiles",
+    details: { appliedInserts, appliedUpdates, unchangedCount },
+  });
 
   return NextResponse.json({
     success: true,

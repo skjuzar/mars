@@ -52,7 +52,18 @@ export default function AdminSeatMasterPage() {
   );
   const [versionId, setVersionId] = useState("");
   const [newVersionName, setNewVersionName] = useState("");
+  const [editingVersion, setEditingVersion] = useState(false);
+  const [editVerName, setEditVerName] = useState("");
+  const [editVerDesc, setEditVerDesc] = useState("");
   const [zones, setZones] = useState<SeatZone[]>([]);
+  const [editingZoneId, setEditingZoneId] = useState<string | null>(null);
+  const [editZoneName, setEditZoneName] = useState("");
+  const [editZoneFloor, setEditZoneFloor] = useState("Floor 1");
+  const [editZoneBand, setEditZoneBand] = useState(1);
+  const [editZonePos, setEditZonePos] = useState<"left" | "middle" | "right" | "full">("full");
+  const [editZoneRows, setEditZoneRows] = useState(10);
+  const [editZoneCols, setEditZoneCols] = useState(5);
+  const [zoneMsg, setZoneMsg] = useState<string | null>(null);
 
   // Section builder fields
   const [floorName, setFloorName] = useState("Floor 1");
@@ -268,7 +279,69 @@ export default function AdminSeatMasterPage() {
 
   const handleDeleteZone = async (zId: string) => {
     if (!confirm("Delete this section and all its seats?")) return;
-    await fetch(`/api/seats?zoneId=${zId}`, { method: "DELETE" });
+    setZoneMsg(null);
+    const res = await fetch(`/api/seats?zoneId=${zId}`, { method: "DELETE" });
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      setZoneMsg(d.error || "Failed to delete section.");
+      return;
+    }
+    if (editingZoneId === zId) setEditingZoneId(null);
+    loadZones(versionId);
+  };
+
+  const handleSaveVersionEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!versionId || !editVerName.trim()) return;
+    const res = await fetch("/api/seat-master/versions", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: versionId,
+        version_name: editVerName.trim(),
+        description: editVerDesc.trim() || null,
+      }),
+    });
+    if (res.ok) {
+      setEditingVersion(false);
+      loadVersions(versionId);
+    }
+  };
+
+  const startEditZone = (z: SeatZone) => {
+    setZoneMsg(null);
+    setEditingZoneId(z.id);
+    setEditZoneName(z.zone_name);
+    setEditZoneFloor(z.floor_name || "Floor 1");
+    setEditZoneBand(z.row_band || 1);
+    setEditZonePos((z.position as "left" | "middle" | "right" | "full") || "full");
+    setEditZoneRows(z.layout_rows || 5);
+    setEditZoneCols(z.layout_cols || 10);
+  };
+
+  const handleSaveZoneEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingZoneId || !editZoneName.trim()) return;
+    setZoneMsg(null);
+    const res = await fetch("/api/seats", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        zone_id: editingZoneId,
+        zone_name: editZoneName.trim(),
+        floor_name: editZoneFloor.trim() || "Floor 1",
+        row_band: editZoneBand,
+        position: editZonePos,
+        layout_rows: editZoneRows,
+        layout_cols: editZoneCols,
+      }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setZoneMsg(d.error || "Failed to update section.");
+      return;
+    }
+    setEditingZoneId(null);
     loadZones(versionId);
   };
 
@@ -642,6 +715,18 @@ export default function AdminSeatMasterPage() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => {
+                        setEditVerName(currentVersion.version_name);
+                        setEditVerDesc(currentVersion.description || "");
+                        setEditingVersion((prev) => !prev);
+                      }}
+                      title="Edit Version Name / Description"
+                      className="px-2.5 py-1 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center gap-1"
+                    >
+                      <Edit className="w-3.5 h-3.5" /> Edit
+                    </button>
+                    <button
+                      type="button"
                       onClick={handleCloneVersion}
                       title="Clone Version"
                       className="px-2.5 py-1 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center gap-1"
@@ -676,6 +761,53 @@ export default function AdminSeatMasterPage() {
                 </button>
               </form>
             </div>
+
+            {editingVersion && currentVersion && (
+              <form
+                onSubmit={handleSaveVersionEdit}
+                className="pt-3 border-t border-slate-200 flex flex-wrap items-end gap-3"
+              >
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Version Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editVerName}
+                    onChange={(e) => setEditVerName(e.target.value)}
+                    className="px-3 py-1.5 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div className="flex-1 min-w-[200px]">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Description (optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={editVerDesc}
+                    onChange={(e) => setEditVerDesc(e.target.value)}
+                    placeholder="Optional notes..."
+                    className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold"
+                  >
+                    Save Version
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingVersion(false)}
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
 
           {/* 2. Add Section / Floor Block Form */}
@@ -813,29 +945,158 @@ export default function AdminSeatMasterPage() {
             </form>
           )}
 
-          {/* Section List Quick Delete */}
+          {/* Section List Quick Edit & Delete */}
+          {zoneMsg && (
+            <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs font-medium text-rose-800">
+              {zoneMsg}
+            </div>
+          )}
           {zones.length > 0 && (
-            <div className="flex flex-wrap gap-2">
-              {zones.map((z) => (
-                <div
-                  key={z.id}
-                  className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-xs font-medium"
-                >
-                  <Armchair className="w-3.5 h-3.5 text-emerald-700" />
-                  <span>
-                    {z.floor_name || "Floor 1"} &bull; {z.zone_name} ({z.position || "full"}
-                    , R{z.start_row || 1}, {z.layout_rows}&times;{z.layout_cols})
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteZone(z.id)}
-                    title="Delete Section"
-                    className="text-rose-500 hover:text-rose-700"
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-2">
+                {zones.map((z) => (
+                  <div
+                    key={z.id}
+                    className={`flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white border text-xs font-medium ${
+                      editingZoneId === z.id
+                        ? "border-emerald-500 ring-1 ring-emerald-500"
+                        : "border-slate-200"
+                    }`}
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
+                    <Armchair className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>
+                      {z.floor_name || "Floor 1"} &bull; {z.zone_name} ({z.position || "full"}
+                      , R{z.start_row || 1}, {z.layout_rows}&times;{z.layout_cols})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => startEditZone(z)}
+                      title="Edit Section"
+                      className="text-emerald-700 hover:text-emerald-900"
+                    >
+                      <Edit className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteZone(z.id)}
+                      title="Delete Section"
+                      className="text-rose-500 hover:text-rose-700"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {editingZoneId && (
+                <form
+                  onSubmit={handleSaveZoneEdit}
+                  className="bg-white rounded-xl border border-emerald-300 p-4 shadow-sm space-y-3"
+                >
+                  <div className="text-xs font-bold text-emerald-900">
+                    Edit Section
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3 items-end">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Floor Name
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={editZoneFloor}
+                        onChange={(e) => setEditZoneFloor(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Section Name
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={editZoneName}
+                        onChange={(e) => setEditZoneName(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Row Band
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={editZoneBand}
+                        onChange={(e) => setEditZoneBand(Number(e.target.value) || 1)}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Position
+                      </label>
+                      <select
+                        value={editZonePos}
+                        onChange={(e) =>
+                          setEditZonePos(
+                            e.target.value as "left" | "middle" | "right" | "full"
+                          )
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                      >
+                        <option value="full">Full Width</option>
+                        <option value="left">Left</option>
+                        <option value="middle">Middle</option>
+                        <option value="right">Right</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Rows
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={40}
+                        value={editZoneRows}
+                        onChange={(e) => setEditZoneRows(Number(e.target.value) || 1)}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Cols
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={40}
+                        value={editZoneCols}
+                        onChange={(e) => setEditZoneCols(Number(e.target.value) || 1)}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="submit"
+                        className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold"
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingZoneId(null)}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
             </div>
           )}
 

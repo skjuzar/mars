@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedContext } from "@/lib/auth-helper";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { resolveSlotVersionIds } from "@/lib/seat-master";
-import { calculateAgeFromYob } from "@/lib/validation";
 import { sendTransactionalEmail } from "@/lib/email";
 import {
   renderTemplateString,
@@ -10,361 +8,13 @@ import {
   templateTextToHtml,
 } from "@/lib/email-templates";
 import { formatDualDate } from "@/lib/hijri";
-import type { MemberProfile, Phase3SeatingRule, SeatType } from "@/types/database";
-
-interface Phase3Config {
-  lqChildMinAge: number;
-  lqChildMaxAge: number;
-  jaaliChildMaxAge: number;
-  jaaliAdultMinAge: number;
-  jaaliAdultMaxAge: number;
-}
-
-interface SeatWithMeta {
-  id: string;
-  zone_id: string;
-  zone_name: string;
-  floor_name: string;
-  version_id: string;
-  version_name: string;
-  row_label: string;
-  seat_number: string;
-  grid_x: number;
-  grid_y: number;
-  seat_type: SeatType;
-  vip_its_number: string | null;
-}
-
-async function loadPhase3Config(
-  admin: ReturnType<typeof createAdminClient>
-): Promise<Phase3Config> {
-  const cfg: Phase3Config = {
-    lqChildMinAge: 7,
-    lqChildMaxAge: 12,
-    jaaliChildMaxAge: 6,
-    jaaliAdultMinAge: 18,
-    jaaliAdultMaxAge: 60,
-  };
-  const { data } = await admin
-    .from("app_settings")
-    .select("setting_key, setting_value")
-    .in("setting_key", [
-      "lq_child_zone_min_age",
-      "lq_child_zone_max_age",
-      "jaali_child_max_age",
-      "jaali_adult_min_age",
-      "jaali_adult_max_age",
-    ]);
-
-  for (const row of data || []) {
-    const val = Number(row.setting_value);
-    if (!Number.isFinite(val) || val < 0) continue;
-    if (row.setting_key === "lq_child_zone_min_age") cfg.lqChildMinAge = Math.floor(val);
-    else if (row.setting_key === "lq_child_zone_max_age") cfg.lqChildMaxAge = Math.floor(val);
-    else if (row.setting_key === "jaali_child_max_age") cfg.jaaliChildMaxAge = Math.floor(val);
-    else if (row.setting_key === "jaali_adult_min_age") cfg.jaaliAdultMinAge = Math.floor(val);
-    else if (row.setting_key === "jaali_adult_max_age") cfg.jaaliAdultMaxAge = Math.floor(val);
-  }
-  return cfg;
-}
-
-function evaluateMemberRule(
-  member: MemberProfile & { age: number; chair_needed: boolean },
-  hofHasSmallChild: boolean,
-  rules: Phase3SeatingRule[],
-  cfg: Phase3Config
-): {
-  priority: number;
-  ruleName: string;
-  targetSeatType: SeatType;
-  targetZoneName: string | null;
-} {
-  const activeRules = [...rules]
-    .filter((r) => r.is_active)
-    .sort((a, b) => a.priority_no - b.priority_no);
-
-  for (const r of activeRules) {
-    const conf = (r.condition_config || {}) as Record<string, unknown>;
-    let matched = false;
-    switch (r.condition_type) {
-      case "vip":
-        matched = Boolean(member.is_vip);
-        break;
-      case "chair":
-        matched = Boolean(member.chair || member.chair_needed);
-        break;
-      case "plus_child":
-        matched =
-          hofHasSmallChild &&
-          member.age >= cfg.jaaliAdultMinAge &&
-          member.age <= cfg.jaaliAdultMaxAge;
-        break;
-      case "age_range": {
-        const minA =
-          typeof conf.min_age === "number" ? conf.min_age : cfg.lqChildMinAge;
-        const maxA =
-          typeof conf.max_age === "number" ? conf.max_age : cfg.lqChildMaxAge;
-        matched = member.age >= minA && member.age <= maxA;
-        break;
-      }
-      case "title": {
-        const targetTitle = String(conf.title || "").trim().toLowerCase();
-        const memTitle = String(member.title || "").trim().toLowerCase();
-        matched = Boolean(targetTitle && memTitle === targetTitle);
-        break;
-      }
-      case "custom": {
-        const field = String(conf.field || "");
-        const expected = String(conf.value || "").trim().toLowerCase();
-        const actual = String(
-          (member as unknown as Record<string, unknown>)[field] ?? ""
-        )
-          .trim()
-          .toLowerCase();
-        matched = Boolean(field && expected && actual === expected);
-        break;
-      }
-    }
-
-    if (matched) {
-      return {
-        priority: r.priority_no,
-        ruleName: r.rule_name,
-        targetSeatType: (r.target_seat_type as SeatType) || "general",
-        targetZoneName: r.target_zone_name || null,
-      };
-    }
-  }
-
-  return {
-    priority: 999,
-    ruleName: "General",
-    targetSeatType: "general",
-    targetZoneName: null,
-  };
-}
-
-async function buildPhase3Context(
-  admin: ReturnType<typeof createAdminClient>,
-  eventId: string,
-  slotId: string
-) {
-  const [
-    { data: slot },
-    { data: collections },
-    { data: rules },
-    { data: membersRaw },
-    { data: regs },
-    { data: allEventSignups },
-    { data: allSlots },
-    cfg,
-  ] = await Promise.all([
-    admin.from("event_days_slots").select("*").eq("id", slotId).single(),
-    admin
-      .from("seat_master_collections")
-      .select("*, items:seat_master_collection_items(version_id, sort_order, version:seat_master_versions(id, version_name))")
-      .order("created_at", { ascending: false }),
-    admin
-      .from("phase3_seating_rules")
-      .select("*")
-      .order("priority_no", { ascending: true }),
-    admin.from("member_profiles").select("*"),
-    admin
-      .from("sherullah_member_registrations")
-      .select("*")
-      .eq("event_id", eventId),
-    admin
-      .from("event_signups")
-      .select("id, slot_id, its_number, seat_id, seat_published, seat_pinned, status")
-      .eq("event_id", eventId)
-      .eq("status", "confirmed"),
-    admin
-      .from("event_days_slots")
-      .select("id, is_lailat_ul_qadr")
-      .eq("event_id", eventId),
-    loadPhase3Config(admin),
-  ]);
-
-  const versionIds = await resolveSlotVersionIds(admin, slot);
-  const { data: rawZones } =
-    versionIds.length > 0
-      ? await admin
-          .from("seat_zones")
-          .select("*, seats(*), version:seat_master_versions(id, version_name)")
-          .in("version_id", versionIds)
-          .order("floor_name", { ascending: true })
-          .order("row_band", { ascending: true })
-          .order("created_at", { ascending: true })
-      : { data: [] };
-
-  const allSeats: SeatWithMeta[] = [];
-  const layoutsMap = new Map<
-    string,
-    { version_id: string; version_name: string; zones: unknown[] }
-  >();
-
-  for (const vid of versionIds) {
-    layoutsMap.set(vid, {
-      version_id: vid,
-      version_name: "Layout",
-      zones: [],
-    });
-  }
-
-  for (const z of rawZones || []) {
-    const vObj = (z as unknown as { version?: { id: string; version_name: string } })
-      .version;
-    const vId = z.version_id || "default";
-    const vName = vObj?.version_name || "Layout";
-    if (!layoutsMap.has(vId)) {
-      layoutsMap.set(vId, { version_id: vId, version_name: vName, zones: [] });
-    }
-    const layout = layoutsMap.get(vId)!;
-    layout.version_name = vName;
-    layout.zones.push(z);
-
-    for (const s of (z.seats || []) as Array<{
-      id: string;
-      zone_id: string;
-      row_label: string;
-      seat_number: string;
-      grid_x: number;
-      grid_y: number;
-      seat_type: SeatType;
-      vip_its_number: string | null;
-    }>) {
-      allSeats.push({
-        ...s,
-        zone_name: z.zone_name,
-        floor_name: z.floor_name || "Floor 1",
-        version_id: vId,
-        version_name: vName,
-      });
-    }
-  }
-
-  const membersWithAge = (membersRaw || []).map((m) => ({
-    ...m,
-    age: calculateAgeFromYob(m.yob),
-  }));
-  const hofHasSmallChild = new Set<string>();
-  for (const m of membersWithAge) {
-    if (m.age <= cfg.jaaliChildMaxAge && m.hof_id) {
-      hofHasSmallChild.add(m.hof_id);
-    }
-  }
-
-  const regByIts = new Map((regs || []).map((r) => [r.its_number, r]));
-  const nonLqIds = new Set(
-    (allSlots || []).filter((s) => !s.is_lailat_ul_qadr).map((s) => s.id)
-  );
-  const phase2JaaliCountByIts = new Map<string, number>();
-  for (const su of allEventSignups || []) {
-    if (su.seat_id && nonLqIds.has(su.slot_id)) {
-      phase2JaaliCountByIts.set(
-        su.its_number,
-        (phase2JaaliCountByIts.get(su.its_number) || 0) + 1
-      );
-    }
-  }
-
-  const slotSignups = (allEventSignups || []).filter((s) => s.slot_id === slotId);
-  const signupByIts = new Map(slotSignups.map((s) => [s.its_number, s]));
-
-  // Attending Lailat-ul Qadr: confirmed signup on LQ slot OR reg.daily OR reg.lailat_ul_qadr
-  const attendingItsSet = new Set<string>();
-  for (const su of slotSignups) attendingItsSet.add(su.its_number);
-  for (const r of regs || []) {
-    if (r.daily || r.lailat_ul_qadr) attendingItsSet.add(r.its_number);
-  }
-
-  const attendees = membersWithAge
-    .filter((m) => attendingItsSet.has(m.its_number))
-    .map((m) => {
-      const reg = regByIts.get(m.its_number);
-      const su = signupByIts.get(m.its_number);
-      const rec = evaluateMemberRule(
-        { ...m, chair_needed: Boolean(reg?.chair_needed) },
-        hofHasSmallChild.has(m.hof_id),
-        (rules || []) as Phase3SeatingRule[],
-        cfg
-      );
-      return {
-        its_number: m.its_number,
-        hof_id: m.hof_id,
-        first_name: m.first_name,
-        last_name: m.last_name,
-        name: `${m.first_name} ${m.last_name}`.trim(),
-        initials: `${m.first_name?.[0] || ""}${m.last_name?.[0] || ""}`.toUpperCase(),
-        age: m.age,
-        title: m.title || null,
-        chair: Boolean(m.chair || reg?.chair_needed),
-        is_vip: Boolean(m.is_vip),
-        has_small_child:
-          hofHasSmallChild.has(m.hof_id) &&
-          m.age >= cfg.jaaliAdultMinAge &&
-          m.age <= cfg.jaaliAdultMaxAge,
-        daily: Boolean(reg?.daily),
-        phase2_jaali_days: phase2JaaliCountByIts.get(m.its_number) || 0,
-        signup_id: su?.id || null,
-        seat_id: su?.seat_id || null,
-        seat_published: su?.seat_published ?? true,
-        seat_pinned: Boolean(su?.seat_pinned),
-        recommended_priority: rec.priority,
-        recommended_rule: rec.ruleName,
-        recommended_seat_type: rec.targetSeatType,
-        recommended_zone_name: rec.targetZoneName,
-      };
-    });
-
-  // Compute Deficit
-  const bookableSeats = allSeats.filter(
-    (s) => s.seat_type !== "aisle" && s.seat_type !== "blocked"
-  );
-  const occupiedSeatIds = new Set(
-    attendees.map((a) => a.seat_id).filter((id): id is string => Boolean(id))
-  );
-  const openBookableSeats = bookableSeats.filter((s) => !occupiedSeatIds.has(s.id));
-  const unassignedAttendees = attendees.filter((a) => !a.seat_id);
-
-  const byCategory: Array<{ category: string; unassigned: number; openSeats: number; deficit: number }> = [];
-  const categories = Array.from(
-    new Set(unassignedAttendees.map((a) => a.recommended_rule))
-  );
-  for (const cat of categories) {
-    const need = unassignedAttendees.filter((a) => a.recommended_rule === cat);
-    const targetType = need[0]?.recommended_seat_type || "general";
-    const openForType = openBookableSeats.filter((s) =>
-      targetType === "chair"
-        ? s.seat_type === "chair"
-        : targetType === "general"
-        ? s.seat_type === "general" || s.seat_type === "standard" || s.seat_type === "jaali"
-        : s.seat_type === targetType
-    ).length;
-    byCategory.push({
-      category: cat,
-      unassigned: need.length,
-      openSeats: openForType,
-      deficit: Math.max(0, need.length - openForType),
-    });
-  }
-
-  return {
-    slot,
-    collections: collections || [],
-    rules: (rules || []) as Phase3SeatingRule[],
-    layouts: Array.from(layoutsMap.values()),
-    allSeats,
-    bookableSeats,
-    attendees,
-    deficit: {
-      totalUnassigned: unassignedAttendees.length,
-      totalOpenSeats: openBookableSeats.length,
-      overallDeficit: Math.max(0, unassignedAttendees.length - openBookableSeats.length),
-      byCategory,
-    },
-  };
-}
+import {
+  buildPhase3Context,
+  findContiguousBlock,
+  sortSeatsByFillDirection,
+  type SeatWithMeta,
+} from "@/lib/phase3-seating";
+import type { SeatType } from "@/types/database";
 
 export async function GET(request: NextRequest) {
   const ctx = await getAuthenticatedContext();
@@ -428,6 +78,8 @@ export async function POST(request: NextRequest) {
       condition_config: body.condition_config || {},
       target_seat_type: body.target_seat_type || "general",
       target_zone_name: body.target_zone_name ? String(body.target_zone_name).trim() : null,
+      zone_steps: Array.isArray(body.zone_steps) ? body.zone_steps : [],
+      sort_order: body.sort_order ? String(body.sort_order) : "age_desc",
       is_active: body.is_active !== false,
     };
     if (body.id) {
@@ -507,12 +159,19 @@ export async function POST(request: NextRequest) {
 
   if (action === "unassign_seat") {
     const itsNumber = String(body.its_number || "");
-    await admin
-      .from("event_signups")
-      .update({ seat_id: null, seat_pinned: false, seat_published: false })
-      .eq("slot_id", slotId)
-      .eq("its_number", itsNumber)
-      .eq("status", "confirmed");
+    await Promise.all([
+      admin
+        .from("event_signups")
+        .update({ seat_id: null, seat_pinned: false, seat_published: false })
+        .eq("slot_id", slotId)
+        .eq("its_number", itsNumber)
+        .eq("status", "confirmed"),
+      admin
+        .from("lq_companion_seats")
+        .delete()
+        .eq("slot_id", slotId)
+        .eq("guardian_its_number", itsNumber),
+    ]);
     return NextResponse.json({ success: true });
   }
 
@@ -535,108 +194,217 @@ export async function POST(request: NextRequest) {
       .eq("seat_pinned", false)
       .eq("seat_published", false)
       .eq("status", "confirmed");
+    try {
+      const { data: pinnedSignups } = await admin
+        .from("event_signups")
+        .select("its_number")
+        .eq("slot_id", slotId)
+        .eq("seat_pinned", true)
+        .eq("status", "confirmed");
+      const pinnedIts = (pinnedSignups || []).map((p) => p.its_number);
+      if (pinnedIts.length > 0) {
+        await admin
+          .from("lq_companion_seats")
+          .delete()
+          .eq("slot_id", slotId)
+          .not("guardian_its_number", "in", `(${pinnedIts.join(",")})`);
+      } else {
+        await admin.from("lq_companion_seats").delete().eq("slot_id", slotId);
+      }
+    } catch {
+      // ignore
+    }
+    return NextResponse.json({ success: true });
+  }
+
+  if (action === "reset_draft") {
+    const { error: resetErr } = await admin
+      .from("event_signups")
+      .update({ seat_id: null, seat_pinned: false, seat_published: false })
+      .eq("slot_id", slotId)
+      .eq("seat_published", false)
+      .eq("status", "confirmed");
+    if (resetErr) {
+      return NextResponse.json(
+        { error: `Failed resetting draft: ${resetErr.message}` },
+        { status: 500 }
+      );
+    }
+    try {
+      await admin.from("lq_companion_seats").delete().eq("slot_id", slotId);
+    } catch {
+      // ignore if 028 migration not run yet
+    }
+    return NextResponse.json({ success: true });
+  }
+
+  if (action === "release_companion") {
+    const seatId = String(body.seat_id || "");
+    if (!seatId) {
+      return NextResponse.json({ error: "Missing seat_id" }, { status: 400 });
+    }
+    const { error: relErr } = await admin
+      .from("lq_companion_seats")
+      .delete()
+      .eq("slot_id", slotId)
+      .eq("seat_id", seatId);
+    if (relErr) {
+      return NextResponse.json(
+        { error: `Failed releasing child hold: ${relErr.message}` },
+        { status: 500 }
+      );
+    }
     return NextResponse.json({ success: true });
   }
 
   if (action === "generate_proposal") {
     const dryRun = Boolean(body.dry_run);
+    const targetRuleName = body.target_rule_name
+      ? String(body.target_rule_name)
+      : null;
     const phase3 = await buildPhase3Context(admin, eventId, slotId);
 
     const takenSeatIds = new Set<string>();
     const assignedMap = new Map<string, { seatId: string; pinned: boolean }>();
+    const companionList: Array<{ guardianIts: string; seatId: string; label: string }> =
+      [];
 
-    // 1. Keep existing pinned seats
+    // 1. Keep existing pinned seats (and any existing assignments when running for a single rule group)
     for (const a of phase3.attendees) {
-      if (a.seat_id && a.seat_pinned) {
+      const keepExisting =
+        a.seat_id && (a.seat_pinned || Boolean(targetRuleName));
+      if (keepExisting && a.seat_id) {
         takenSeatIds.add(a.seat_id);
-        assignedMap.set(a.its_number, { seatId: a.seat_id, pinned: true });
+        assignedMap.set(a.its_number, { seatId: a.seat_id, pinned: a.seat_pinned });
+      }
+    }
+    for (const c of phase3.companionSeats || []) {
+      if (assignedMap.has(c.guardian_its_number)) {
+        takenSeatIds.add(c.seat_id);
+        companionList.push({
+          guardianIts: c.guardian_its_number,
+          seatId: c.seat_id,
+          label: c.label,
+        });
       }
     }
 
     // 2. VIP Pre-Pinning (seats with vip_its_number)
-    for (const seat of phase3.bookableSeats) {
-      if (!seat.vip_its_number || takenSeatIds.has(seat.id)) continue;
-      const vipAttendee = phase3.attendees.find(
-        (a) => a.its_number === seat.vip_its_number && !assignedMap.has(a.its_number)
-      );
-      if (vipAttendee) {
-        takenSeatIds.add(seat.id);
-        assignedMap.set(vipAttendee.its_number, { seatId: seat.id, pinned: true });
+    if (!targetRuleName) {
+      for (const seat of phase3.bookableSeats) {
+        if (!seat.vip_its_number || takenSeatIds.has(seat.id)) continue;
+        const vipAttendee = phase3.attendees.find(
+          (a) => a.its_number === seat.vip_its_number && !assignedMap.has(a.its_number)
+        );
+        if (vipAttendee) {
+          takenSeatIds.add(seat.id);
+          assignedMap.set(vipAttendee.its_number, { seatId: seat.id, pinned: true });
+        }
       }
     }
 
-    // 3. Sort remaining attendees by rule priority, HOF grouping, Daily & Phase 2 fairness
+    // 3. Sort remaining attendees by rule priority and rule-specific sort_order
     const remaining = phase3.attendees
-      .filter((a) => !assignedMap.has(a.its_number))
+      .filter((a) => {
+        if (assignedMap.has(a.its_number)) return false;
+        if (targetRuleName && a.recommended_rule !== targetRuleName) return false;
+        return true;
+      })
       .sort((a, b) => {
         if (a.recommended_priority !== b.recommended_priority) {
           return a.recommended_priority - b.recommended_priority;
+        }
+        const sortMode = a.recommended_sort_order || "age_desc";
+        if (sortMode === "age_desc" && a.age !== b.age) return b.age - a.age;
+        if (sortMode === "age_asc" && a.age !== b.age) return a.age - b.age;
+        if (sortMode === "hof_id_asc" && a.hof_id !== b.hof_id) {
+          return a.hof_id.localeCompare(b.hof_id);
         }
         if (a.daily !== b.daily) return a.daily ? -1 : 1;
         if (a.phase2_jaali_days !== b.phase2_jaali_days) {
           return a.phase2_jaali_days - b.phase2_jaali_days;
         }
-        if (a.hof_id !== b.hof_id) return a.hof_id.localeCompare(b.hof_id);
         return a.its_number.localeCompare(b.its_number);
       });
 
-    const pickSeatForAttendee = (
-      att: (typeof remaining)[number]
-    ): SeatWithMeta | null => {
-      const open = phase3.bookableSeats.filter((s) => !takenSeatIds.has(s.id));
-      const zoneMatch = (s: SeatWithMeta) =>
-        !att.recommended_zone_name ||
-        s.zone_name.toLowerCase().includes(att.recommended_zone_name.toLowerCase()) ||
-        s.floor_name.toLowerCase().includes(att.recommended_zone_name.toLowerCase());
-
-      // Strict Chair rule: Chair members get Chair seats only
-      if (att.recommended_seat_type === "chair") {
-        return open.find((s) => s.seat_type === "chair" && zoneMatch(s)) || null;
-      }
-
-      // Try exact seat_type + zone match
-      const exact = open.find(
-        (s) =>
-          zoneMatch(s) &&
-          (att.recommended_seat_type === "general"
-            ? s.seat_type === "general" ||
-              s.seat_type === "standard" ||
-              s.seat_type === "jaali"
-            : s.seat_type === att.recommended_seat_type)
-      );
-      if (exact) return exact;
-
-      // Fallback within target zone (general/standard) if zone specified
-      if (att.recommended_zone_name) {
-        const inZone = open.find(
-          (s) =>
-            zoneMatch(s) &&
-            (s.seat_type === "general" ||
-              s.seat_type === "standard" ||
-              s.seat_type === "jaali")
-        );
-        if (inZone) return inZone;
-      }
-
-      // General fallback (only if rule is general or non-chair soft zone)
-      if (att.recommended_seat_type !== "vip") {
-        return (
-          open.find(
-            (s) =>
-              s.seat_type === "general" ||
-              s.seat_type === "standard" ||
-              s.seat_type === "jaali"
-          ) || null
-        );
-      }
-      return null;
+    const matchesSeatType = (s: SeatWithMeta, desiredType: string): boolean => {
+      if (desiredType === "chair") return s.seat_type === "chair";
+      if (desiredType === "vip") return s.seat_type === "vip";
+      // Protected guard: never assign vip or chair seats to non-VIP / non-Chair rules
+      if (s.seat_type === "vip" || s.seat_type === "chair") return false;
+      if (desiredType === "plus_child") return s.seat_type === "plus_child" || s.seat_type === "general" || s.seat_type === "standard";
+      if (desiredType === "child") return s.seat_type === "child" || s.seat_type === "general" || s.seat_type === "standard";
+      return true;
     };
 
     for (const att of remaining) {
-      const seat = pickSeatForAttendee(att);
-      if (seat) {
-        takenSeatIds.add(seat.id);
-        assignedMap.set(att.its_number, { seatId: seat.id, pinned: false });
+      const open = phase3.bookableSeats.filter((s) => !takenSeatIds.has(s.id));
+      const steps =
+        att.recommended_zone_steps && att.recommended_zone_steps.length > 0
+          ? att.recommended_zone_steps
+          : att.recommended_zone_name
+          ? [{ zone_name: att.recommended_zone_name, fill_direction: "row_ltr" as const }]
+          : [];
+
+      let placed = false;
+
+      for (const step of steps) {
+        const zn = step.zone_name.trim().toLowerCase();
+        const zoneOpen = open.filter(
+          (s) =>
+            (s.zone_name.toLowerCase().includes(zn) ||
+              s.floor_name.toLowerCase().includes(zn)) &&
+            matchesSeatType(s, step.seat_type || att.recommended_seat_type)
+        );
+        if (zoneOpen.length === 0) continue;
+
+        // Contiguous block for +Child with adjacent child seat(s)
+        const extraChildren =
+          att.recommended_seat_type === "plus_child"
+            ? att.adjacent_child_seats_needed || 0
+            : 0;
+        if (extraChildren > 0) {
+          const block = findContiguousBlock(zoneOpen, 1 + extraChildren);
+          if (block && block.length >= 1 + extraChildren) {
+            takenSeatIds.add(block[0].id);
+            assignedMap.set(att.its_number, { seatId: block[0].id, pinned: false });
+            for (let k = 1; k <= extraChildren; k++) {
+              takenSeatIds.add(block[k].id);
+              companionList.push({
+                guardianIts: att.its_number,
+                seatId: block[k].id,
+                label:
+                  att.companion_seat_labels?.[k - 1] ||
+                  `Child of ${att.first_name?.[0] ? `${att.first_name[0]}. ` : ""}${att.last_name}`,
+              });
+            }
+            placed = true;
+            break;
+          }
+        }
+
+        const ordered = sortSeatsByFillDirection(
+          zoneOpen,
+          step.fill_direction || "row_ltr"
+        );
+        if (ordered.length > 0) {
+          takenSeatIds.add(ordered[0].id);
+          assignedMap.set(att.its_number, { seatId: ordered[0].id, pinned: false });
+          placed = true;
+          break;
+        }
+      }
+
+      // Soft fallback if no zone_steps matched (only for non-VIP / non-Chair)
+      if (!placed && att.recommended_seat_type !== "vip" && att.recommended_seat_type !== "chair" && steps.length === 0) {
+        const fallbackSeats = sortSeatsByFillDirection(
+          open.filter((s) => matchesSeatType(s, att.recommended_seat_type)),
+          "row_ltr"
+        );
+        if (fallbackSeats.length > 0) {
+          takenSeatIds.add(fallbackSeats[0].id);
+          assignedMap.set(att.its_number, { seatId: fallbackSeats[0].id, pinned: false });
+        }
       }
     }
 
@@ -646,34 +414,94 @@ export async function POST(request: NextRequest) {
     const openAfter = phase3.bookableSeats.filter((s) => !takenSeatIds.has(s.id));
 
     if (!dryRun) {
-      // Save draft assignments (seat_published = false)
-      for (const att of phase3.attendees) {
-        const assignment = assignedMap.get(att.its_number);
-        const seatId = assignment?.seatId || null;
-        const pinned = assignment?.pinned || false;
-        if (att.signup_id) {
-          await admin
-            .from("event_signups")
-            .update({
-              seat_id: seatId,
-              seat_pinned: pinned,
-              seat_published: false,
-            })
-            .eq("id", att.signup_id);
-        } else if (seatId) {
-          await admin.from("event_signups").insert({
-            event_id: eventId,
-            slot_id: slotId,
-            its_number: att.its_number,
-            signed_up_by_auth_id: ctx.user.id,
-            seat_id: seatId,
-            signup_role: "attendee",
-            raza_status: "not_required",
-            status: "confirmed",
+      // 1. Clear unpinned seat assignments in bulk first to avoid unique (slot_id, seat_id) collisions when seats swap
+      const unpinnedSignupIds = phase3.attendees
+        .filter((att) => {
+          const assignment = assignedMap.get(att.its_number);
+          return Boolean(att.signup_id) && !assignment?.pinned;
+        })
+        .map((att) => att.signup_id as string);
+
+      for (let i = 0; i < unpinnedSignupIds.length; i += 200) {
+        const chunk = unpinnedSignupIds.slice(i, i + 200);
+        const { error: clearErr } = await admin
+          .from("event_signups")
+          .update({
+            seat_id: null,
+            seat_pinned: false,
             seat_published: false,
-            seat_pinned: pinned,
-          });
+          })
+          .in("id", chunk);
+        if (clearErr) {
+          return NextResponse.json(
+            { error: `Failed clearing draft seats: ${clearErr.message}` },
+            { status: 500 }
+          );
         }
+      }
+
+      // 2. Save draft assignments (seat_published = false) in parallel batches
+      const toSave = phase3.attendees.filter((att) => {
+        const assignment = assignedMap.get(att.its_number);
+        return Boolean(assignment?.seatId);
+      });
+
+      for (let i = 0; i < toSave.length; i += 25) {
+        const batch = toSave.slice(i, i + 25);
+        const results = await Promise.all(
+          batch.map((att) => {
+            const assignment = assignedMap.get(att.its_number)!;
+            const seatId = assignment.seatId;
+            const pinned = assignment.pinned;
+            if (att.signup_id) {
+              return admin
+                .from("event_signups")
+                .update({
+                  seat_id: seatId,
+                  seat_pinned: pinned,
+                  seat_published: false,
+                })
+                .eq("id", att.signup_id);
+            }
+            return admin.from("event_signups").insert({
+              event_id: eventId,
+              slot_id: slotId,
+              its_number: att.its_number,
+              signed_up_by_auth_id: ctx.user.id,
+              seat_id: seatId,
+              signup_role: "attendee",
+              raza_status: "not_required",
+              status: "confirmed",
+              seat_published: false,
+              seat_pinned: pinned,
+            });
+          })
+        );
+        const firstErr = results.find((r) => r.error)?.error;
+        if (firstErr) {
+          return NextResponse.json(
+            { error: `Failed saving draft assignment: ${firstErr.message}` },
+            { status: 500 }
+          );
+        }
+      }
+
+      // Sync lq_companion_seats for adjacent child holds
+      try {
+        await admin.from("lq_companion_seats").delete().eq("slot_id", slotId);
+        if (companionList.length > 0) {
+          await admin.from("lq_companion_seats").insert(
+            companionList.map((c) => ({
+              event_id: eventId,
+              slot_id: slotId,
+              guardian_its_number: c.guardianIts,
+              seat_id: c.seatId,
+              label: c.label,
+            }))
+          );
+        }
+      } catch {
+        // ignore if 028 migration not run yet
       }
     }
 
@@ -681,6 +509,7 @@ export async function POST(request: NextRequest) {
       dryRun,
       totalAttendees: phase3.attendees.length,
       proposedSeated: assignedMap.size,
+      companionSeatsReserved: companionList.length,
       unassignedCount: unassignedAfter.length,
       openSeatsRemaining: openAfter.length,
       overallDeficit: Math.max(0, unassignedAfter.length - openAfter.length),

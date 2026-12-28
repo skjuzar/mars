@@ -1,3 +1,5 @@
+import { createAdminClient } from "@/lib/supabase/admin";
+
 const buckets = new Map<string, { count: number; resetAt: number }>();
 
 /**
@@ -25,6 +27,47 @@ export function checkRateLimit(
 
   entry.count += 1;
   return { allowed: true, retryAfterSeconds: 0 };
+}
+
+/**
+ * Distributed fixed-window rate limiter backed by Supabase Postgres RPC.
+ * Falls back to in-memory checkRateLimit if the RPC/table is unavailable.
+ */
+export async function checkRateLimitDistributed(
+  key: string,
+  maxRequests: number,
+  windowMs: number
+): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+  try {
+    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!url || !serviceKey || url.includes("placeholder")) {
+      return checkRateLimit(key, maxRequests, windowMs);
+    }
+
+    const admin = createAdminClient();
+    const { data, error } = await admin.rpc("check_rate_limit", {
+      p_key: key,
+      p_max: maxRequests,
+      p_window_ms: windowMs,
+    });
+
+    if (error || !data) {
+      return checkRateLimit(key, maxRequests, windowMs);
+    }
+
+    const row = Array.isArray(data) ? data[0] : data;
+    if (typeof row?.allowed === "boolean") {
+      return {
+        allowed: row.allowed,
+        retryAfterSeconds: Number(row.retry_after_seconds) || 0,
+      };
+    }
+  } catch {
+    // Fallback to in-memory rate limit if DB is unreachable
+  }
+
+  return checkRateLimit(key, maxRequests, windowMs);
 }
 
 export function getClientIp(headers: Headers): string {

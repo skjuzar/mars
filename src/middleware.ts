@@ -7,6 +7,12 @@ export async function middleware(request: NextRequest) {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   if (!url || !key || url.includes("placeholder")) {
+    if (process.env.NODE_ENV === "production") {
+      return NextResponse.json(
+        { error: "Authentication service is not configured." },
+        { status: 500 }
+      );
+    }
     return supabaseResponse;
   }
 
@@ -29,14 +35,37 @@ export async function middleware(request: NextRequest) {
     data: { user },
   } = await supabase.auth.getUser();
 
+  const pathname = request.nextUrl.pathname;
   const protectedPaths = ["/dashboard", "/profile", "/events", "/admin", "/super-admin"];
-  const isProtected = protectedPaths.some((p) => request.nextUrl.pathname.startsWith(p));
+  const isProtected = protectedPaths.some((p) => pathname.startsWith(p));
 
   if (isProtected && !user) {
     const redirectUrl = request.nextUrl.clone();
     redirectUrl.pathname = "/";
-    redirectUrl.searchParams.set("redirectedFrom", request.nextUrl.pathname);
+    if (pathname.startsWith("/") && !pathname.startsWith("//")) {
+      redirectUrl.searchParams.set("redirectedFrom", pathname);
+    }
     return NextResponse.redirect(redirectUrl);
+  }
+
+  if (user && (pathname.startsWith("/admin") || pathname.startsWith("/super-admin"))) {
+    const { data: role } = await supabase.rpc("get_my_role");
+    if (pathname.startsWith("/super-admin") && role !== "super_admin") {
+      const dashUrl = request.nextUrl.clone();
+      dashUrl.pathname = "/dashboard";
+      dashUrl.search = "";
+      return NextResponse.redirect(dashUrl);
+    }
+    if (
+      pathname.startsWith("/admin") &&
+      role !== "admin" &&
+      role !== "super_admin"
+    ) {
+      const dashUrl = request.nextUrl.clone();
+      dashUrl.pathname = "/dashboard";
+      dashUrl.search = "";
+      return NextResponse.redirect(dashUrl);
+    }
   }
 
   return supabaseResponse;

@@ -17,9 +17,7 @@ export async function GET() {
   const admin = createAdminClient();
   const { data, error } = await admin
     .from("pending_signups")
-    .select(
-      "*, member:member_profiles(its_number, first_name, last_name, hof_id, role)"
-    )
+    .select("*")
     .eq("status", "pending")
     .order("created_at", { ascending: false });
 
@@ -27,7 +25,36 @@ export async function GET() {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  return NextResponse.json({ pending: data || [] });
+  const rows = data || [];
+  const itsList = Array.from(new Set(rows.map((r) => r.its_number).filter(Boolean)));
+  const memberByIts = new Map<
+    string,
+    {
+      its_number: string;
+      first_name: string;
+      middle_name: string | null;
+      last_name: string;
+      hof_id: string;
+      role: string;
+    }
+  >();
+
+  if (itsList.length > 0) {
+    const { data: profiles } = await admin
+      .from("member_profiles")
+      .select("its_number, first_name, middle_name, last_name, hof_id, role")
+      .in("its_number", itsList);
+    for (const p of profiles || []) {
+      memberByIts.set(p.its_number, p);
+    }
+  }
+
+  const pending = rows.map((r) => ({
+    ...r,
+    member: memberByIts.get(r.its_number) || null,
+  }));
+
+  return NextResponse.json({ pending });
 }
 
 export async function POST(request: NextRequest) {
@@ -66,14 +93,43 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: unbanErr.message }, { status: 400 });
     }
 
-    // 2. Link member profile (only if still unclaimed)
-    await admin
-      .from("member_profiles")
-      .update({ auth_user_id: pending.auth_user_id })
-      .eq("its_number", pending.its_number)
-      .is("auth_user_id", null);
+    // 2. Create Guest profile (if new guest) or link unclaimed existing profile
+    if (pending.is_guest) {
+      const { data: existingProfile } = await admin
+        .from("member_profiles")
+        .select("its_number")
+        .eq("its_number", pending.its_number)
+        .maybeSingle();
 
-    // 3. Add email to member_contacts if not already present
+      if (!existingProfile) {
+        const { error: insertProfErr } = await admin.from("member_profiles").insert({
+          its_number: pending.its_number,
+          hof_id: pending.hof_id || pending.its_number,
+          first_name: pending.first_name || "Guest",
+          middle_name: pending.middle_name || null,
+          last_name: pending.last_name || "Member",
+          yob: pending.yob || 2000,
+          chair: Boolean(pending.chair),
+          guest: true,
+          role: "member",
+          auth_user_id: pending.auth_user_id,
+        });
+        if (insertProfErr) {
+          return NextResponse.json(
+            { error: `Failed creating Guest profile: ${insertProfErr.message}` },
+            { status: 400 }
+          );
+        }
+      }
+    } else {
+      await admin
+        .from("member_profiles")
+        .update({ auth_user_id: pending.auth_user_id })
+        .eq("its_number", pending.its_number)
+        .is("auth_user_id", null);
+    }
+
+    // 3. Add email (and phone for guest) to member_contacts if not already present
     const { data: existingContact } = await admin
       .from("member_contacts")
       .select("id")
@@ -87,8 +143,25 @@ export async function POST(request: NextRequest) {
         its_number: pending.its_number,
         contact_type: "email",
         contact_value: pending.email,
-        is_default: false,
+        is_default: Boolean(pending.is_guest),
       });
+    }
+
+    if (pending.is_guest && pending.phone) {
+      const { data: existingPhone } = await admin
+        .from("member_contacts")
+        .select("id")
+        .eq("its_number", pending.its_number)
+        .eq("contact_type", "phone")
+        .maybeSingle();
+      if (!existingPhone) {
+        await admin.from("member_contacts").insert({
+          its_number: pending.its_number,
+          contact_type: "phone",
+          contact_value: pending.phone,
+          is_default: true,
+        });
+      }
     }
 
     await admin

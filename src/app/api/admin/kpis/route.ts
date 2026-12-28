@@ -3,6 +3,7 @@ import { getAuthenticatedContext } from "@/lib/auth-helper";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { calculateAgeFromYob } from "@/lib/validation";
 import { computeSherullahQuota } from "@/lib/sherullah";
+import { computeLqCapacityDemand } from "@/lib/phase3-seating";
 import { resolveVersionIdsForSlots } from "@/lib/seat-master";
 
 const BOOKABLE_TYPES = [
@@ -15,6 +16,19 @@ const BOOKABLE_TYPES = [
 ] as const;
 
 type BookableType = (typeof BOOKABLE_TYPES)[number];
+
+async function fetchAllPages<T>(
+  fetchPage: (from: number, to: number) => PromiseLike<{ data: T[] | null }>
+): Promise<T[]> {
+  const all: T[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data } = await fetchPage(from, from + 999);
+    if (!data || data.length === 0) break;
+    all.push(...data);
+    if (data.length < 1000) break;
+  }
+  return all;
+}
 
 function emptyTypeCounts(): Record<BookableType, number> {
   return {
@@ -43,53 +57,81 @@ export async function GET(request: NextRequest) {
   }
 
   const admin = createAdminClient();
-  const { data: versions, error: vErr } = await admin
-    .from("seat_master_versions")
-    .select("id, version_name, is_active")
-    .order("created_at", { ascending: false });
+  const [{ data: versions, error: vErr }, { data: rawCollections }] =
+    await Promise.all([
+      admin
+        .from("seat_master_versions")
+        .select("id, version_name, is_active")
+        .order("created_at", { ascending: false }),
+      admin
+        .from("seat_master_collections")
+        .select(
+          "id, collection_name, is_active, items:seat_master_collection_items(version_id, sort_order)"
+        )
+        .eq("is_active", true)
+        .order("collection_name", { ascending: true }),
+    ]);
 
   if (vErr) {
     return NextResponse.json({ error: vErr.message }, { status: 500 });
   }
 
+  const collections = (rawCollections || []).map((c) => ({
+    id: c.id,
+    collection_name: c.collection_name,
+    is_active: c.is_active,
+    version_ids: (
+      (c.items || []) as Array<{ version_id: string; sort_order: number }>
+    )
+      .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
+      .map((i) => i.version_id)
+      .filter(Boolean),
+  }));
+
   const requestedVersionId = request.nextUrl.searchParams.get("versionId");
   const activeVersions = (versions || []).filter((v) => v.is_active);
-  const isAllActive =
-    requestedVersionId === "all_active" ||
-    (!requestedVersionId && activeVersions.length > 0);
-  const activeVersion =
-    (versions || []).find((v) => v.id === requestedVersionId) ||
-    activeVersions[0] ||
-    (versions || [])[0] ||
-    null;
+  const defaultSelection =
+    collections.length > 0
+      ? `collection:${collections[0].id}`
+      : activeVersions[0]?.id || (versions || [])[0]?.id || null;
+  const effectiveSelection = requestedVersionId || defaultSelection;
 
-  if ((!isAllActive && !activeVersion) || (isAllActive && activeVersions.length === 0)) {
+  let targetVersionIds: string[] = [];
+  if (effectiveSelection?.startsWith("collection:")) {
+    const colId = effectiveSelection.slice("collection:".length);
+    const col = collections.find((c) => c.id === colId);
+    targetVersionIds = col ? col.version_ids : [];
+  } else if (effectiveSelection) {
+    const ver = (versions || []).find((v) => v.id === effectiveSelection);
+    if (ver) targetVersionIds = [ver.id];
+  }
+
+  const versionNameById = new Map(
+    (versions || []).map((v) => [v.id, v.version_name])
+  );
+
+  if (targetVersionIds.length === 0) {
     return NextResponse.json({
       versions: versions || [],
-      selectedVersionId: isAllActive ? "all_active" : null,
+      collections: collections.map(({ id, collection_name, is_active }) => ({
+        id,
+        collection_name,
+        is_active,
+      })),
+      selectedVersionId: effectiveSelection,
       totalCapacity: 0,
       bySeatType: emptyTypeCounts(),
       byFloor: [],
     });
   }
 
-  let zonesQuery = admin
+  const { data: zones, error: zErr } = await admin
     .from("seat_zones")
     .select("id, version_id, zone_name, floor_name, row_band, position, seats(seat_type)")
+    .in("version_id", targetVersionIds)
     .order("floor_name", { ascending: true })
     .order("row_band", { ascending: true })
     .order("created_at", { ascending: true });
-
-  if (isAllActive) {
-    zonesQuery = zonesQuery.in(
-      "version_id",
-      activeVersions.map((v) => v.id)
-    );
-  } else if (activeVersion) {
-    zonesQuery = zonesQuery.eq("version_id", activeVersion.id);
-  }
-
-  const { data: zones, error: zErr } = await zonesQuery;
 
   if (zErr) {
     return NextResponse.json({ error: zErr.message }, { status: 500 });
@@ -115,7 +157,12 @@ export async function GET(request: NextRequest) {
   >();
 
   for (const z of zones || []) {
-    const floor = z.floor_name || "Floor 1";
+    const rawFloor = z.floor_name || "Floor 1";
+    const verName = versionNameById.get(z.version_id);
+    const floor =
+      targetVersionIds.length > 1 && verName
+        ? `${verName} — ${rawFloor}`
+        : rawFloor;
     if (!floorMap.has(floor)) {
       floorMap.set(floor, {
         floor_name: floor,
@@ -139,13 +186,9 @@ export async function GET(request: NextRequest) {
       totalCapacity += 1;
     }
 
-    const versionLabel = isAllActive
-      ? versions?.find((v) => v.id === z.version_id)?.version_name
-      : null;
-
     floorEntry.sections.push({
       id: z.id,
-      zone_name: versionLabel ? `${versionLabel} — ${z.zone_name}` : z.zone_name,
+      zone_name: z.zone_name,
       position: z.position || "full",
       total: secTotal,
       byType: secCounts,
@@ -155,7 +198,7 @@ export async function GET(request: NextRequest) {
   const [{ data: membersRaw }, { data: ageSettings }] = await Promise.all([
     admin
       .from("member_profiles")
-      .select("its_number, hof_id, first_name, last_name, yob, guest, chair"),
+      .select("its_number, hof_id, first_name, middle_name, last_name, yob, guest, chair"),
     admin
       .from("app_settings")
       .select("setting_key, setting_value")
@@ -304,18 +347,150 @@ export async function GET(request: NextRequest) {
     null;
 
   let sherullahQuotaKpi = null;
+  let lqCapacityDemand = null;
+  let sherullahUnsignedKpi = null;
   if (targetSherullah) {
-    const quotaSummary = await computeSherullahQuota(admin, targetSherullah.id);
-    const { data: ineligibleRegs } = await admin
-      .from("sherullah_member_registrations")
-      .select(
-        "its_number, jaali_ineligible_reasons, member:member_profiles(hof_id, first_name, last_name)"
-      )
-      .eq("event_id", targetSherullah.id)
-      .eq("jaali_eligible", false);
+    const [
+      quotaSummary,
+      { data: ineligibleRegs },
+      { data: lqSlots },
+      { data: allShRegs },
+      allShSignups,
+    ] = await Promise.all([
+      computeSherullahQuota(admin, targetSherullah.id),
+      admin
+        .from("sherullah_member_registrations")
+        .select(
+          "its_number, jaali_ineligible_reasons, member:member_profiles(hof_id, first_name, last_name)"
+        )
+        .eq("event_id", targetSherullah.id)
+        .eq("jaali_eligible", false),
+      admin
+        .from("event_days_slots")
+        .select("id")
+        .eq("event_id", targetSherullah.id)
+        .eq("is_lailat_ul_qadr", true)
+        .order("event_date", { ascending: true })
+        .limit(1),
+      admin
+        .from("sherullah_member_registrations")
+        .select(
+          "its_number, daily, weekend_only, layali_fadhela, lailat_ul_qadr, jaali_eligible, jaali_requested, jaali_quota_days"
+        )
+        .eq("event_id", targetSherullah.id),
+      fetchAllPages<{ its_number: string }>((from, to) =>
+        admin
+          .from("event_signups")
+          .select("its_number")
+          .eq("event_id", targetSherullah.id)
+          .eq("status", "confirmed")
+          .range(from, to)
+      ),
+    ]);
+
+    const signedUpSet = new Set<string>([
+      ...(allShRegs || []).map((r) => r.its_number),
+      ...(allShSignups || []).map((s) => s.its_number),
+    ]);
+
+    const unsignedAgeGroups = {
+      "7-13": 0,
+      "14-18": 0,
+      "19-26": 0,
+      "27-69": 0,
+      ">=70": 0,
+    };
+    const unsignedMembers: HofMemberItem[] = [];
+    let totalEligibleMembers = 0;
+    let signedUpCount = 0;
+
+    for (const m of membersRaw || []) {
+      const age = calculateAgeFromYob(m.yob);
+      if (age < 7) continue;
+      totalEligibleMembers += 1;
+      if (signedUpSet.has(m.its_number)) {
+        signedUpCount += 1;
+        continue;
+      }
+      if (age <= 13) unsignedAgeGroups["7-13"] += 1;
+      else if (age <= 18) unsignedAgeGroups["14-18"] += 1;
+      else if (age <= 26) unsignedAgeGroups["19-26"] += 1;
+      else if (age <= 69) unsignedAgeGroups["27-69"] += 1;
+      else unsignedAgeGroups[">=70"] += 1;
+
+      unsignedMembers.push({
+        hof_id: m.hof_id,
+        its_number: m.its_number,
+        name: `${m.first_name} ${m.last_name}`.trim(),
+        last_name: m.last_name || "",
+        age,
+      });
+    }
+
+    unsignedMembers.sort((a, b) => {
+      const ln = a.last_name.localeCompare(b.last_name);
+      if (ln !== 0) return ln;
+      const hof = a.hof_id.localeCompare(b.hof_id);
+      if (hof !== 0) return hof;
+      return b.age - a.age;
+    });
+
+    sherullahUnsignedKpi = {
+      eventId: targetSherullah.id,
+      totalEligibleMembers,
+      signedUpCount,
+      notSignedUpCount: unsignedMembers.length,
+      ageGroups: unsignedAgeGroups,
+      unsignedMembers,
+    };
+
+    if (lqSlots && lqSlots.length > 0) {
+      lqCapacityDemand = await computeLqCapacityDemand(
+        admin,
+        targetSherullah.id,
+        lqSlots[0].id
+      );
+    }
+
+    const memberByIts = new Map(
+      (membersRaw || []).map((m) => [m.its_number, m])
+    );
+    const eligibleQuotaMembers = (allShRegs || [])
+      .filter((r) => r.jaali_eligible && r.jaali_requested)
+      .map((r) => {
+        const mp = memberByIts.get(r.its_number);
+        const qInfo = quotaSummary.memberQuotas[r.its_number];
+        const signupType = r.daily
+          ? "Daily"
+          : r.weekend_only
+          ? "Weekend"
+          : r.layali_fadhela
+          ? "Layali Fadhela"
+          : "Custom";
+        return {
+          its_number: r.its_number,
+          hof_id: mp?.hof_id || "—",
+          name: mp
+            ? [mp.first_name, mp.middle_name, mp.last_name]
+                .filter(Boolean)
+                .join(" ")
+                .trim()
+            : r.its_number,
+          signupType,
+          isDaily: Boolean(r.daily),
+          signedUpDays: qInfo?.signedUpDays ?? 0,
+          calculatedQuota: qInfo?.quota ?? 0,
+          assignedQuota: Number(r.jaali_quota_days) || 0,
+        };
+      })
+      .sort(
+        (a, b) =>
+          b.signedUpDays - a.signedUpDays || a.name.localeCompare(b.name)
+      );
 
     sherullahQuotaKpi = {
       ...quotaSummary,
+      eligibleQuotaMembers,
       ineligibleMembers: (ineligibleRegs || []).map((r) => {
         const mp = (r as unknown as {
           member?: { hof_id: string; first_name: string; last_name: string };
@@ -370,14 +545,18 @@ export async function GET(request: NextRequest) {
     new Set(Array.from(slotVersionsMap.values()).flat())
   );
 
-  const [{ data: slotSignupsRaw }, { data: slotZonesRaw }] = await Promise.all([
+  const [slotSignupsRaw, { data: slotZonesRaw }] = await Promise.all([
     upcomingSlotIds.length > 0
-      ? admin
-          .from("event_signups")
-          .select("slot_id, its_number, seat_id")
-          .in("slot_id", upcomingSlotIds)
-          .eq("status", "confirmed")
-      : Promise.resolve({ data: [] as Array<{ slot_id: string; its_number: string; seat_id: string | null }> }),
+      ? fetchAllPages<{ slot_id: string; its_number: string; seat_id: string | null }>(
+          (from, to) =>
+            admin
+              .from("event_signups")
+              .select("slot_id, its_number, seat_id")
+              .in("slot_id", upcomingSlotIds)
+              .eq("status", "confirmed")
+              .range(from, to)
+        )
+      : Promise.resolve([] as Array<{ slot_id: string; its_number: string; seat_id: string | null }>),
     versionIdsForSlots.length > 0
       ? admin
           .from("seat_zones")
@@ -458,15 +637,29 @@ export async function GET(request: NextRequest) {
     };
   });
 
-  return NextResponse.json({
-    versions: versions || [],
-    selectedVersionId: isAllActive ? "all_active" : activeVersion?.id || null,
-    totalCapacity,
-    bySeatType: totalByType,
-    byFloor: Array.from(floorMap.values()),
-    memberKpis,
-    sherullahEvents: sherullahEvents || [],
-    sherullahQuotaKpi,
-    rollingFiveDays,
-  });
+  return NextResponse.json(
+    {
+      versions: versions || [],
+      collections: collections.map(({ id, collection_name, is_active }) => ({
+        id,
+        collection_name,
+        is_active,
+      })),
+      selectedVersionId: effectiveSelection,
+      totalCapacity,
+      bySeatType: totalByType,
+      byFloor: Array.from(floorMap.values()),
+      memberKpis,
+      sherullahEvents: sherullahEvents || [],
+      sherullahQuotaKpi,
+      sherullahUnsignedKpi,
+      lqCapacityDemand,
+      rollingFiveDays,
+    },
+    {
+      headers: {
+        "Cache-Control": "private, max-age=30, stale-while-revalidate=60",
+      },
+    }
+  );
 }
