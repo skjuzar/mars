@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedContext } from "@/lib/auth-helper";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { logAuditEvent } from "@/lib/audit";
+import { hasPermission } from "@/lib/permissions";
 import { sendTransactionalEmail } from "@/lib/email";
 import {
   renderTemplateString,
@@ -18,7 +20,15 @@ import type { SeatType } from "@/types/database";
 
 export async function GET(request: NextRequest) {
   const ctx = await getAuthenticatedContext();
-  if (!ctx || (ctx.role !== "admin" && ctx.role !== "super_admin")) {
+  if (
+    !ctx ||
+    !hasPermission(
+      ctx.role,
+      ctx.adminAccessMode,
+      ctx.adminPermissions,
+      "admin:phase3_seating"
+    )
+  ) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
@@ -38,7 +48,15 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   const ctx = await getAuthenticatedContext();
-  if (!ctx || (ctx.role !== "admin" && ctx.role !== "super_admin")) {
+  if (
+    !ctx ||
+    !hasPermission(
+      ctx.role,
+      ctx.adminAccessMode,
+      ctx.adminPermissions,
+      "admin:phase3_seating"
+    )
+  ) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
@@ -154,6 +172,14 @@ export async function POST(request: NextRequest) {
         seat_pinned: false,
       });
     }
+    await logAuditEvent(admin, {
+      actorEmail: ctx.user.email || "unknown",
+      action: "lq_manual_assign",
+      targetType: "event_signups",
+      targetId: itsNumber,
+      eventId,
+      details: { slotId, seatId },
+    });
     return NextResponse.json({ success: true });
   }
 
@@ -172,6 +198,14 @@ export async function POST(request: NextRequest) {
         .eq("slot_id", slotId)
         .eq("guardian_its_number", itsNumber),
     ]);
+    await logAuditEvent(admin, {
+      actorEmail: ctx.user.email || "unknown",
+      action: "lq_unassign_seat",
+      targetType: "event_signups",
+      targetId: itsNumber,
+      eventId,
+      details: { slotId },
+    });
     return NextResponse.json({ success: true });
   }
 
@@ -183,6 +217,14 @@ export async function POST(request: NextRequest) {
       .eq("slot_id", slotId)
       .eq("its_number", itsNumber)
       .eq("status", "confirmed");
+    await logAuditEvent(admin, {
+      actorEmail: ctx.user.email || "unknown",
+      action: "lq_toggle_pin",
+      targetType: "event_signups",
+      targetId: itsNumber,
+      eventId,
+      details: { slotId, pinned: Boolean(body.pinned) },
+    });
     return NextResponse.json({ success: true });
   }
 
@@ -214,6 +256,13 @@ export async function POST(request: NextRequest) {
     } catch {
       // ignore
     }
+    await logAuditEvent(admin, {
+      actorEmail: ctx.user.email || "unknown",
+      action: "lq_clear_unpinned",
+      targetType: "event_days_slots",
+      targetId: slotId,
+      eventId,
+    });
     return NextResponse.json({ success: true });
   }
 
@@ -235,6 +284,13 @@ export async function POST(request: NextRequest) {
     } catch {
       // ignore if 028 migration not run yet
     }
+    await logAuditEvent(admin, {
+      actorEmail: ctx.user.email || "unknown",
+      action: "lq_reset_draft",
+      targetType: "event_days_slots",
+      targetId: slotId,
+      eventId,
+    });
     return NextResponse.json({ success: true });
   }
 
@@ -254,6 +310,14 @@ export async function POST(request: NextRequest) {
         { status: 500 }
       );
     }
+    await logAuditEvent(admin, {
+      actorEmail: ctx.user.email || "unknown",
+      action: "lq_release_companion",
+      targetType: "lq_companion_seats",
+      targetId: seatId,
+      eventId,
+      details: { slotId, seatId },
+    });
     return NextResponse.json({ success: true });
   }
 
@@ -503,6 +567,20 @@ export async function POST(request: NextRequest) {
       } catch {
         // ignore if 028 migration not run yet
       }
+
+      await logAuditEvent(admin, {
+        actorEmail: ctx.user.email || "unknown",
+        action: "lq_generate_proposal",
+        targetType: "event_days_slots",
+        targetId: slotId,
+        eventId,
+        details: {
+          proposedSeated: assignedMap.size,
+          companionSeatsReserved: companionList.length,
+          unassignedCount: unassignedAfter.length,
+          targetRuleName,
+        },
+      });
     }
 
     return NextResponse.json({
@@ -573,9 +651,21 @@ export async function POST(request: NextRequest) {
         htmlContent: templateTextToHtml(
           renderTemplateString(tmpl.body_template, vars)
         ),
+        eventId,
+        eventType: "sherullah",
+        createdBy: ctx.user.email || undefined,
       });
       notifiedCount += 1;
     }
+
+    await logAuditEvent(admin, {
+      actorEmail: ctx.user.email || "unknown",
+      action: "lq_publish_and_notify",
+      targetType: "event_days_slots",
+      targetId: slotId,
+      eventId,
+      details: { notifiedCount },
+    });
 
     return NextResponse.json({ success: true, notifiedCount });
   }

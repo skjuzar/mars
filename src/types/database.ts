@@ -10,6 +10,7 @@ export interface MemberProfile {
   yob: number;
   age?: number;
   is_adult?: boolean;
+  is_sherullah_eligible?: boolean;
   guest: boolean;
 
   street_name: string | null;
@@ -43,6 +44,8 @@ export interface MemberProfile {
 
   is_vip: boolean;
   role: UserRole;
+  admin_access_mode?: "full" | "custom";
+  admin_permissions?: string[];
   auth_user_id: string | null;
   contacts?: MemberContact[];
 }

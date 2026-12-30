@@ -1,6 +1,7 @@
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { calculateAgeFromYob } from "@/lib/validation";
+import type { AdminAccessMode } from "@/lib/permissions";
 import type { MemberProfile, UserRole } from "@/types/database";
 
 export async function getAuthenticatedContext() {
@@ -68,6 +69,7 @@ export async function getAuthenticatedContext() {
       ...m,
       age,
       is_adult: age >= 14,
+      is_sherullah_eligible: age >= 7,
     };
   });
 
@@ -77,6 +79,27 @@ export async function getAuthenticatedContext() {
   let role: UserRole = "member";
   if (ownRoles.includes("super_admin")) role = "super_admin";
   else if (ownRoles.includes("admin")) role = "admin";
+
+  let adminAccessMode: AdminAccessMode = "full";
+  let adminPermissions: string[] = [];
+  if (role === "admin") {
+    const adminProfiles = directMembers.filter((m) => m.role === "admin");
+    const hasFullProfile = adminProfiles.some(
+      (m) => m.admin_access_mode !== "custom"
+    );
+    if (hasFullProfile) {
+      adminAccessMode = "full";
+    } else {
+      adminAccessMode = "custom";
+      const permSet = new Set<string>();
+      for (const m of adminProfiles) {
+        for (const p of m.admin_permissions || []) {
+          if (typeof p === "string") permSet.add(p);
+        }
+      }
+      adminPermissions = Array.from(permSet);
+    }
+  }
 
   const hasSmallChildren = familyMembers.some(
     (m) =>
@@ -88,6 +111,8 @@ export async function getAuthenticatedContext() {
   return {
     user,
     role,
+    adminAccessMode,
+    adminPermissions,
     familyMembers,
     hasSmallChildren,
   };

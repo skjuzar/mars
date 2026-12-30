@@ -1,5 +1,12 @@
 import type { Metadata } from "next";
+import { Plus_Jakarta_Sans } from "next/font/google";
 import "./globals.css";
+
+const plusJakarta = Plus_Jakarta_Sans({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
+  display: "swap",
+});
 
 export const metadata: Metadata = {
   title: "MARS- Miqaat Access and Registration System",
@@ -14,7 +21,11 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body className="min-h-screen flex flex-col antialiased">{children}</body>
+      <body
+        className={`${plusJakarta.className} min-h-screen flex flex-col antialiased`}
+      >
+        {children}
+      </body>
     </html>
   );
 }

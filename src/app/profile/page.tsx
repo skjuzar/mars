@@ -1,9 +1,11 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Check, Plus, Save, Star, Trash2, User } from "lucide-react";
+import { Check, Pencil, Plus, Save, Star, Trash2, User, X } from "lucide-react";
 import { PortalShell, type FamilyContextState } from "@/components/PortalShell";
 import { AddressAutocomplete } from "@/components/AddressAutocomplete";
+import { createClient } from "@/lib/supabase/client";
+import { showToast } from "@/lib/ui-feedback";
 import type { MemberProfile } from "@/types/database";
 
 export default function ProfilePage() {
@@ -21,6 +23,11 @@ export default function ProfilePage() {
 
   const [newEmail, setNewEmail] = useState("");
   const [newPhone, setNewPhone] = useState("");
+  const [editingContactKey, setEditingContactKey] = useState<string | null>(null);
+  const [editingContactValue, setEditingContactValue] = useState("");
+  const [editingLoginEmail, setEditingLoginEmail] = useState(false);
+  const [newLoginEmail, setNewLoginEmail] = useState("");
+  const [loginEmailBusy, setLoginEmailBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [allowSecondaryContacts, setAllowSecondaryContacts] = useState(true);
 
@@ -56,6 +63,71 @@ export default function ProfilePage() {
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("email_changed") === "1") {
+      setStatusMsg("Your login email has been verified and updated.");
+      params.delete("email_changed");
+      const nextUrl = params.toString()
+        ? `${window.location.pathname}?${params.toString()}`
+        : window.location.pathname;
+      window.history.replaceState({}, "", nextUrl);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!statusMsg) return;
+    const isErr = /^error:/i.test(statusMsg);
+    showToast(statusMsg.replace(/^error:\s*/i, ""), isErr ? "error" : "success");
+  }, [statusMsg]);
+
+  const handleChangeLoginEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStatusMsg(null);
+    setLoginEmailBusy(true);
+    try {
+      const checkRes = await fetch("/api/profile/change-login-email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ new_email: newLoginEmail }),
+      });
+      const checkData = await checkRes.json();
+      if (!checkRes.ok) {
+        setStatusMsg(`Error: ${checkData.error || "Invalid email"}`);
+        return;
+      }
+
+      const supabase = createClient();
+      const { error } = await supabase.auth.updateUser(
+        { email: checkData.newEmail },
+        {
+          emailRedirectTo: `${window.location.origin}/auth/callback?next=/profile`,
+        }
+      );
+
+      if (error) {
+        const msg = /already|exists|registered/i.test(error.message)
+          ? "This email is already registered as a login for another account."
+          : error.message;
+        setStatusMsg(`Error: ${msg}`);
+        return;
+      }
+
+      setEditingLoginEmail(false);
+      setNewLoginEmail("");
+      setStatusMsg(
+        `Verification link sent to ${checkData.newEmail}. Your login email remains ${ctx?.email} until you confirm.`
+      );
+    } catch (err) {
+      setStatusMsg(
+        `Error: ${err instanceof Error ? err.message : "Failed to update login email"}`
+      );
+    } finally {
+      setLoginEmailBusy(false);
+    }
+  };
 
   const handleSelectMember = (its: string) => {
     setSelectedIts(its);
@@ -148,6 +220,36 @@ export default function ProfilePage() {
     refreshFamily(member.its_number);
   };
 
+  const handleSaveEditContact = async (
+    contactId: string | null,
+    contactType: "email" | "phone"
+  ) => {
+    if (!member) return;
+    setStatusMsg(null);
+    const res = await fetch("/api/profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        its_number: member.its_number,
+        action: "edit",
+        contact_id: contactId || "",
+        contact_type: contactType,
+        contact_value: editingContactValue,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setStatusMsg(`Error: ${data.error}`);
+      return;
+    }
+    setEditingContactKey(null);
+    setEditingContactValue("");
+    setStatusMsg(
+      contactType === "email" ? "Email updated." : "Phone number updated."
+    );
+    refreshFamily(member.its_number);
+  };
+
   return (
     <PortalShell>
       <div className="space-y-6">
@@ -183,7 +285,7 @@ export default function ProfilePage() {
         )}
 
         {member && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
             {/* Section 1: Identity & Family */}
             <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
               <h2 className="font-bold text-slate-900 border-b border-slate-100 pb-2">
@@ -201,15 +303,69 @@ export default function ProfilePage() {
                 <div>
                   <span className="text-xs text-slate-500 block">Full Name</span>
                   <span className="font-semibold">
-                    {member.title ? `${member.title} ` : ""}
-                    {member.first_name} {member.middle_name || ""} {member.last_name}
+                    {[member.first_name, member.middle_name, member.last_name]
+                      .filter(Boolean)
+                      .join(" ")}
                   </span>
                 </div>
-                <div>
-                  <span className="text-xs text-slate-500 block">YOB / Age</span>
-                  <span className="font-semibold">
-                    {member.yob} ({member.age} yrs)
-                  </span>
+                <div className="col-span-2 pt-1 border-t border-slate-100">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-slate-500">
+                      Account Login Email
+                    </span>
+                    {!editingLoginEmail && ctx?.email && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingLoginEmail(true);
+                          setNewLoginEmail(ctx.email);
+                        }}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:text-emerald-900"
+                      >
+                        <Pencil className="w-3 h-3" /> Change
+                      </button>
+                    )}
+                  </div>
+                  {editingLoginEmail ? (
+                    <form
+                      onSubmit={handleChangeLoginEmail}
+                      className="mt-1.5 space-y-2"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="email"
+                          required
+                          value={newLoginEmail}
+                          onChange={(e) => setNewLoginEmail(e.target.value)}
+                          placeholder="Enter new login email..."
+                          className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-emerald-300 rounded-lg bg-white"
+                        />
+                        <button
+                          type="submit"
+                          disabled={loginEmailBusy}
+                          className="px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-semibold shrink-0"
+                        >
+                          {loginEmailBusy ? "Sending..." : "Verify"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingLoginEmail(false)}
+                          className="p-1.5 rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-100 shrink-0"
+                          title="Cancel"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        A confirmation link will be sent to the new address. Your
+                        current login email stays active until verified.
+                      </p>
+                    </form>
+                  ) : (
+                    <span className="font-semibold text-slate-800 break-all block">
+                      {ctx?.email || "—"}
+                    </span>
+                  )}
                 </div>
                 <div>
                   <span className="text-xs text-slate-500 block mb-1">Guest</span>
@@ -304,38 +460,13 @@ export default function ProfilePage() {
               </div>
             </div>
 
-            {/* Section 2: Community & Organization */}
-            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
-              <h2 className="font-bold text-slate-900 border-b border-slate-100 pb-2">
-                2. Community &amp; Organization
-              </h2>
-              <div className="grid grid-cols-2 gap-3 text-sm">
-                <div>
-                  <span className="text-xs text-slate-500 block">Organization</span>
-                  <span className="font-semibold">{member.org || "—"}</span>
-                </div>
-                <div>
-                  <span className="text-xs text-slate-500 block">Madrasa</span>
-                  <span className="font-semibold">
-                    {member.mdr_nm || "—"} {member.mdr_no ? `(#${member.mdr_no})` : ""}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-xs text-slate-500 block">Haafiz / Prime</span>
-                  <span className="font-semibold">
-                    {member.haafiz || "No"} / {member.prime || "—"}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Section 3: Address (Radar.com) */}
+            {/* Section 2: Address (Radar.com) */}
             <form
               onSubmit={handleSaveProfile}
               className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4"
             >
               <h2 className="font-bold text-slate-900 border-b border-slate-100 pb-2">
-                3. Address
+                2. Address
               </h2>
 
               <div>
@@ -354,7 +485,7 @@ export default function ProfilePage() {
                 />
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs text-slate-600 mb-1">Apt/Unit</label>
                   <input
@@ -402,40 +533,146 @@ export default function ProfilePage() {
               </button>
             </form>
 
-            {/* Section 4: Multi-Email & Multi-Phone */}
+            {/* Section 3: Multi-Email & Multi-Phone */}
             <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
               <h2 className="font-bold text-slate-900 border-b border-slate-100 pb-2">
-                4. Contacts {allowSecondaryContacts ? "(1 Default Each)" : "(Default Only)"}
+                3. Contacts {allowSecondaryContacts ? "(1 Default Each)" : "(Default Only)"}
               </h2>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-emerald-50/70 border border-emerald-200 rounded-lg p-3 text-xs">
-                <div>
-                  <span className="text-emerald-800 font-semibold block">
-                    Default Communication Email
-                  </span>
-                  <span className="text-slate-800 font-medium break-all">
-                    {(member.contacts || []).find(
-                      (c) => c.contact_type === "email" && c.is_default
-                    )?.contact_value ||
-                      (member.contacts || []).find((c) => c.contact_type === "email")
-                        ?.contact_value ||
-                      "—"}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-emerald-800 font-semibold block">
-                    Default Communication Phone
-                  </span>
-                  <span className="text-slate-800 font-medium">
-                    {(member.contacts || []).find(
-                      (c) => c.contact_type === "phone" && c.is_default
-                    )?.contact_value ||
-                      (member.contacts || []).find((c) => c.contact_type === "phone")
-                        ?.contact_value ||
-                      "—"}
-                  </span>
-                </div>
-              </div>
+              {(() => {
+                const defaultEmailContact =
+                  (member.contacts || []).find(
+                    (c) => c.contact_type === "email" && c.is_default
+                  ) || (member.contacts || []).find((c) => c.contact_type === "email");
+                const defaultPhoneContact =
+                  (member.contacts || []).find(
+                    (c) => c.contact_type === "phone" && c.is_default
+                  ) || (member.contacts || []).find((c) => c.contact_type === "phone");
+
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-emerald-50/70 border border-emerald-200 rounded-lg p-3 text-xs">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-emerald-800 font-semibold">
+                          Default Communication Email
+                        </span>
+                        {!allowSecondaryContacts &&
+                          editingContactKey !== "default-email" && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingContactKey("default-email");
+                                setEditingContactValue(
+                                  defaultEmailContact?.contact_value || ""
+                                );
+                              }}
+                              title="Edit Default Email"
+                              className="inline-flex items-center gap-1 text-emerald-700 hover:text-emerald-900 font-semibold"
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                          )}
+                      </div>
+                      {editingContactKey === "default-email" ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="email"
+                            value={editingContactValue}
+                            onChange={(e) => setEditingContactValue(e.target.value)}
+                            placeholder="Enter email..."
+                            className="flex-1 min-w-0 px-2 py-1 text-xs border border-emerald-300 rounded bg-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleSaveEditContact(
+                                defaultEmailContact?.id || null,
+                                "email"
+                              )
+                            }
+                            title="Save Email"
+                            className="p-1 rounded bg-emerald-700 text-white hover:bg-emerald-800"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingContactKey(null)}
+                            title="Cancel"
+                            className="p-1 rounded border border-slate-300 bg-white text-slate-600 hover:bg-slate-100"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-slate-800 font-medium break-all block">
+                          {defaultEmailContact?.contact_value || "—"}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-emerald-800 font-semibold">
+                          Default Communication Phone
+                        </span>
+                        {!allowSecondaryContacts &&
+                          editingContactKey !== "default-phone" && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingContactKey("default-phone");
+                                setEditingContactValue(
+                                  defaultPhoneContact?.contact_value || ""
+                                );
+                              }}
+                              title="Edit Default Phone"
+                              className="inline-flex items-center gap-1 text-emerald-700 hover:text-emerald-900 font-semibold"
+                            >
+                              <Pencil className="w-3 h-3" /> Edit
+                            </button>
+                          )}
+                      </div>
+                      {editingContactKey === "default-phone" ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="tel"
+                            value={editingContactValue}
+                            onChange={(e) => setEditingContactValue(e.target.value)}
+                            placeholder="10-15 digits..."
+                            className="flex-1 min-w-0 px-2 py-1 text-xs border border-emerald-300 rounded bg-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleSaveEditContact(
+                                defaultPhoneContact?.id || null,
+                                "phone"
+                              )
+                            }
+                            title="Save Phone"
+                            className="p-1 rounded bg-emerald-700 text-white hover:bg-emerald-800"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingContactKey(null)}
+                            title="Cancel"
+                            className="p-1 rounded border border-slate-300 bg-white text-slate-600 hover:bg-slate-100"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-slate-800 font-medium block">
+                          {defaultPhoneContact?.contact_value || "—"}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {allowSecondaryContacts ? (
                 <>
@@ -448,38 +685,86 @@ export default function ProfilePage() {
                           .map((c) => (
                             <div
                               key={c.id}
-                              className="flex items-center justify-between text-xs bg-slate-50 px-3 py-2 rounded-lg border border-slate-200"
+                              className="flex items-center justify-between gap-2 text-xs bg-slate-50 px-3 py-2 rounded-lg border border-slate-200"
                             >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <span className="truncate">{c.contact_value}</span>
-                                {c.is_default && (
-                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold shrink-0">
-                                    Default
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() => handleSetDefault(c.id, "email")}
-                                  title={c.is_default ? "Default Email" : "Set as Default"}
-                                  className={`p-1 rounded ${
-                                    c.is_default
-                                      ? "text-amber-600 bg-amber-50"
-                                      : "text-slate-400 hover:text-amber-600"
-                                  }`}
-                                >
-                                  <Star className="w-3.5 h-3.5 fill-current" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteContact(c.id)}
-                                  title="Delete Email"
-                                  className="p-1 rounded text-rose-500 hover:bg-rose-50"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
+                              {editingContactKey === c.id ? (
+                                <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                                  <input
+                                    type="email"
+                                    value={editingContactValue}
+                                    onChange={(e) =>
+                                      setEditingContactValue(e.target.value)
+                                    }
+                                    className="flex-1 min-w-0 px-2 py-1 text-xs border border-emerald-300 rounded bg-white"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleSaveEditContact(c.id, "email")
+                                    }
+                                    title="Save Email"
+                                    className="p-1 rounded bg-emerald-700 text-white hover:bg-emerald-800 shrink-0"
+                                  >
+                                    <Check className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingContactKey(null)}
+                                    title="Cancel"
+                                    className="p-1 rounded border border-slate-300 bg-white text-slate-600 hover:bg-slate-100 shrink-0"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <>
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="truncate">
+                                      {c.contact_value}
+                                    </span>
+                                    {c.is_default && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold shrink-0">
+                                        Default
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingContactKey(c.id);
+                                        setEditingContactValue(c.contact_value);
+                                      }}
+                                      title="Edit Email"
+                                      className="p-1 rounded text-slate-500 hover:text-emerald-700 hover:bg-emerald-50"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSetDefault(c.id, "email")}
+                                      title={
+                                        c.is_default ? "Default Email" : "Set as Default"
+                                      }
+                                      className={`p-1 rounded ${
+                                        c.is_default
+                                          ? "text-amber-600 bg-amber-50"
+                                          : "text-slate-400 hover:text-amber-600"
+                                      }`}
+                                    >
+                                      <Star className="w-3.5 h-3.5 fill-current" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteContact(c.id)}
+                                      title="Delete Email"
+                                      className="p-1 rounded text-rose-500 hover:bg-rose-50"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </>
+                              )}
                             </div>
                           ))}
                       </div>
@@ -512,38 +797,86 @@ export default function ProfilePage() {
                           .map((c) => (
                             <div
                               key={c.id}
-                              className="flex items-center justify-between text-xs bg-slate-50 px-3 py-2 rounded-lg border border-slate-200"
+                              className="flex items-center justify-between gap-2 text-xs bg-slate-50 px-3 py-2 rounded-lg border border-slate-200"
                             >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <span className="truncate">{c.contact_value}</span>
-                                {c.is_default && (
-                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold shrink-0">
-                                    Default
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() => handleSetDefault(c.id, "phone")}
-                                  title={c.is_default ? "Default Phone" : "Set as Default"}
-                                  className={`p-1 rounded ${
-                                    c.is_default
-                                      ? "text-amber-600 bg-amber-50"
-                                      : "text-slate-400 hover:text-amber-600"
-                                  }`}
-                                >
-                                  <Star className="w-3.5 h-3.5 fill-current" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteContact(c.id)}
-                                  title="Delete Phone"
-                                  className="p-1 rounded text-rose-500 hover:bg-rose-50"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
+                              {editingContactKey === c.id ? (
+                                <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                                  <input
+                                    type="tel"
+                                    value={editingContactValue}
+                                    onChange={(e) =>
+                                      setEditingContactValue(e.target.value)
+                                    }
+                                    className="flex-1 min-w-0 px-2 py-1 text-xs border border-emerald-300 rounded bg-white"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleSaveEditContact(c.id, "phone")
+                                    }
+                                    title="Save Phone"
+                                    className="p-1 rounded bg-emerald-700 text-white hover:bg-emerald-800 shrink-0"
+                                  >
+                                    <Check className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingContactKey(null)}
+                                    title="Cancel"
+                                    className="p-1 rounded border border-slate-300 bg-white text-slate-600 hover:bg-slate-100 shrink-0"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <>
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="truncate">
+                                      {c.contact_value}
+                                    </span>
+                                    {c.is_default && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold shrink-0">
+                                        Default
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingContactKey(c.id);
+                                        setEditingContactValue(c.contact_value);
+                                      }}
+                                      title="Edit Phone"
+                                      className="p-1 rounded text-slate-500 hover:text-emerald-700 hover:bg-emerald-50"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSetDefault(c.id, "phone")}
+                                      title={
+                                        c.is_default ? "Default Phone" : "Set as Default"
+                                      }
+                                      className={`p-1 rounded ${
+                                        c.is_default
+                                          ? "text-amber-600 bg-amber-50"
+                                          : "text-slate-400 hover:text-amber-600"
+                                      }`}
+                                    >
+                                      <Star className="w-3.5 h-3.5 fill-current" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteContact(c.id)}
+                                      title="Delete Phone"
+                                      className="p-1 rounded text-rose-500 hover:bg-rose-50"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </>
+                              )}
                             </div>
                           ))}
                       </div>
@@ -575,10 +908,10 @@ export default function ProfilePage() {
               )}
             </div>
 
-            {/* Section 5: Khidmat & Committees */}
-            <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
+            {/* Section 4: Khidmat & Committees */}
+            <div className="md:col-span-2 xl:col-span-3 bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-3">
               <h2 className="font-bold text-slate-900 border-b border-slate-100 pb-2">
-                5. Khidmat, Committees &amp; Seating Eligibility
+                4. Khidmat, Committees
               </h2>
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 text-sm">
                 <div>
@@ -618,18 +951,8 @@ export default function ProfilePage() {
                   <span className="font-semibold">{member.muntasebaat || "—"}</span>
                 </div>
                 <div>
-                  <span className="text-xs text-slate-500 block">Riba</span>
-                  <span className="font-semibold">{member.riba || "—"}</span>
-                </div>
-                <div>
-                  <span className="text-xs text-slate-500 block">Momkid / Moms</span>
-                  <span className="font-semibold">
-                    {member.momkid || "—"} / {member.moms || "—"}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-xs text-slate-500 block">VIP Status</span>
-                  <span className="font-semibold">{member.is_vip ? "Yes" : "No"}</span>
+                  <span className="text-xs text-slate-500 block">Haafiz</span>
+                  <span className="font-semibold">{member.haafiz || "No"}</span>
                 </div>
               </div>
             </div>

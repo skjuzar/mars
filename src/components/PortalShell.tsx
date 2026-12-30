@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AppHeader } from "@/components/HeaderWidget";
 import { NewsFeed } from "@/components/NewsFeed";
+import { UiFeedbackHost } from "@/components/UiFeedbackHost";
 import { createClient } from "@/lib/supabase/client";
 import type { MemberProfile, UserRole } from "@/types/database";
 
@@ -12,6 +13,8 @@ const LAST_ACTIVITY_KEY = "mars_last_activity_ts";
 export interface FamilyContextState {
   email: string;
   role: UserRole;
+  adminAccessMode?: "full" | "custom";
+  adminPermissions?: string[];
   hasSmallChildren: boolean;
   familyMembers: MemberProfile[];
 }
@@ -164,15 +167,22 @@ export function PortalShell({
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50">
-      <AppHeader role={ctx?.role} userEmail={ctx?.email} userName={userName} />
+      <AppHeader
+        role={ctx?.role}
+        adminAccessMode={ctx?.adminAccessMode}
+        adminPermissions={ctx?.adminPermissions}
+        userEmail={ctx?.email}
+        userName={userName}
+      />
       <main
-        className={`flex-1 w-full mx-auto py-6 ${
+        className={`flex-1 w-full mx-auto py-6 pb-24 md:pb-6 ${
           wide ? "max-w-[1800px] px-6" : "max-w-7xl px-4"
         }`}
       >
         {children}
       </main>
       {showNewsFeed && <NewsFeed compact />}
+      <UiFeedbackHost />
 
       {warningSecondsLeft !== null && (
         <div

@@ -163,13 +163,13 @@ export default function LandingPage() {
                 <div className="p-3 rounded-xl bg-white border border-slate-200 shadow-sm">
                   <div className="font-bold text-emerald-800">Family Grouping</div>
                   <div className="text-slate-500 mt-0.5">
-                    Select any eligible adult (14+) under your HOF ID
+                    Select any eligible adult under your HOF ID
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-white border border-slate-200 shadow-sm">
                   <div className="font-bold text-emerald-800">Smart Seating</div>
                   <div className="text-slate-500 mt-0.5">
-                    VIP, Chair, Children&apos;s &amp; General zones by profile
+                    Chair, Children&apos;s &amp; General zones by criteria
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-white border border-slate-200 shadow-sm">
