@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedContext } from "@/lib/auth-helper";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { logAuditEvent } from "@/lib/audit";
+import { ALL_ADMIN_PERMISSION_KEYS, hasPermission } from "@/lib/permissions";
 import {
   calculateAgeFromYob,
   emailSchema,
@@ -10,7 +12,10 @@ import {
 
 export async function GET() {
   const ctx = await getAuthenticatedContext();
-  if (!ctx || (ctx.role !== "admin" && ctx.role !== "super_admin")) {
+  if (
+    !ctx ||
+    !hasPermission(ctx.role, ctx.adminAccessMode, ctx.adminPermissions, "admin:members")
+  ) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
@@ -78,6 +83,18 @@ export async function PATCH(request: NextRequest) {
     validPhone = normalizePhone(String(body.default_phone));
   }
 
+  const sanitizedAccessMode =
+    body.admin_access_mode === "custom" ? "custom" : "full";
+  const sanitizedPermissions = Array.isArray(body.admin_permissions)
+    ? Array.from(
+        new Set(
+          body.admin_permissions
+            .map((p: unknown) => String(p))
+            .filter((p: string) => ALL_ADMIN_PERMISSION_KEYS.has(p))
+        )
+      )
+    : undefined;
+
   const admin = createAdminClient();
   const { error } = await admin
     .from("member_profiles")
@@ -105,6 +122,12 @@ export async function PATCH(request: NextRequest) {
       org: body.org,
       city: body.city,
       role: body.role,
+      ...(body.admin_access_mode !== undefined
+        ? { admin_access_mode: sanitizedAccessMode }
+        : {}),
+      ...(sanitizedPermissions !== undefined
+        ? { admin_permissions: sanitizedPermissions }
+        : {}),
       updated_at: new Date().toISOString(),
     })
     .eq("its_number", itsNumber);
@@ -169,6 +192,24 @@ export async function PATCH(request: NextRequest) {
     }
   }
 
+  await logAuditEvent(admin, {
+    actorEmail: ctx.user.email || "unknown",
+    action: "edit_member",
+    targetType: "member_profiles",
+    targetId: itsNumber,
+    details: {
+      hof_id: body.hof_id,
+      title: body.title,
+      role: body.role,
+      admin_access_mode: body.admin_access_mode,
+      admin_permissions: sanitizedPermissions,
+      chair: body.chair,
+      guest: body.guest,
+      is_vip: body.is_vip,
+      riba: body.riba,
+    },
+  });
+
   return NextResponse.json({ success: true });
 }
 
@@ -193,5 +234,12 @@ export async function DELETE(request: NextRequest) {
     .eq("its_number", itsNumber);
 
   if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+  await logAuditEvent(admin, {
+    actorEmail: ctx.user.email || "unknown",
+    action: "delete_member",
+    targetType: "member_profiles",
+    targetId: itsNumber,
+  });
+
   return NextResponse.json({ success: true });
 }

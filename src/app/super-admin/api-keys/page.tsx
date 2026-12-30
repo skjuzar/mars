@@ -70,6 +70,7 @@ export default function SuperAdminApiKeysPage() {
   const [sherullahWaitlistCapPct, setSherullahWaitlistCapPct] = useState(25);
   const [sherullahEditLockoutHours, setSherullahEditLockoutHours] = useState(4);
   const [sessionIdleTimeoutMinutes, setSessionIdleTimeoutMinutes] = useState(30);
+  const [auditLogRetentionDays, setAuditLogRetentionDays] = useState(30);
   const [lqChildMinAge, setLqChildMinAge] = useState(7);
   const [lqChildMaxAge, setLqChildMaxAge] = useState(12);
   const [lqInfantMaxAge, setLqInfantMaxAge] = useState(3);
@@ -128,6 +129,9 @@ export default function SuperAdminApiKeysPage() {
           }
           if (typeof d.session_idle_timeout_minutes === "number") {
             setSessionIdleTimeoutMinutes(d.session_idle_timeout_minutes);
+          }
+          if (typeof d.audit_log_retention_days === "number") {
+            setAuditLogRetentionDays(d.audit_log_retention_days);
           }
           setImportAvScanEnabled(d.import_av_scan_enabled === true);
           setImportAvFailClosed(d.import_av_fail_closed !== false);
@@ -618,6 +622,68 @@ export default function SuperAdminApiKeysPage() {
                         err instanceof Error
                           ? err.message
                           : "Failed to save timeout"
+                      );
+                    } finally {
+                      setSavingSetting(null);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+
+            <div className="py-3 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-semibold text-slate-900">
+                  Deleted-Event Audit Log Retention (Days)
+                </div>
+                <p className="text-xs text-slate-500">
+                  Number of days after an event is deleted before its audit logs become
+                  eligible for purge (default 30 days). Active event logs are never
+                  auto-expired.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0}
+                  max={3650}
+                  value={auditLogRetentionDays}
+                  onChange={(e) =>
+                    setAuditLogRetentionDays(
+                      Math.max(0, Math.floor(Number(e.target.value) || 0))
+                    )
+                  }
+                  className="w-20 px-2.5 py-1.5 text-sm border border-slate-300 rounded-lg"
+                />
+                <button
+                  type="button"
+                  disabled={savingSetting === "audit_log_retention_days"}
+                  onClick={async () => {
+                    setSavingSetting("audit_log_retention_days");
+                    setMsg(null);
+                    try {
+                      const res = await fetch("/api/settings", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          setting_key: "audit_log_retention_days",
+                          setting_value: auditLogRetentionDays,
+                        }),
+                      });
+                      const d = await res.json();
+                      if (!res.ok)
+                        throw new Error(d.error || "Failed to save retention days");
+                      setMsg(
+                        `Deleted-event audit log retention saved (${auditLogRetentionDays} days).`
+                      );
+                    } catch (err) {
+                      setMsg(
+                        err instanceof Error
+                          ? err.message
+                          : "Failed to save retention days"
                       );
                     } finally {
                       setSavingSetting(null);

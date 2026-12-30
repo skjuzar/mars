@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { PortalShell } from "@/components/PortalShell";
 import { formatDualDate } from "@/lib/hijri";
+import { requestConfirm, showToast } from "@/lib/ui-feedback";
 import type {
   EventRecord,
   EventSlot,
@@ -584,8 +585,15 @@ export default function AdminPhase3SeatingPage() {
                 <button
                   type="button"
                   disabled={busy || assignedAttendees.length === 0}
-                  onClick={() => {
-                    if (confirm("Clear all unpinned draft seat assignments?")) {
+                  onClick={async () => {
+                    const ok = await requestConfirm({
+                      title: "Clear Unpinned Draft Assignments?",
+                      message:
+                        "This will clear all unpinned draft seat assignments.",
+                      confirmLabel: "Clear Unpinned",
+                      variant: "danger",
+                    });
+                    if (ok) {
                       runAction(
                         { action: "clear_unpinned" },
                         "Cleared unpinned draft assignments."
@@ -600,12 +608,15 @@ export default function AdminPhase3SeatingPage() {
                 <button
                   type="button"
                   disabled={busy || allPublished || assignedAttendees.length === 0}
-                  onClick={() => {
-                    if (
-                      confirm(
-                        "Reset ALL draft seat assignments (including pinned draft seats and companion holds)?"
-                      )
-                    ) {
+                  onClick={async () => {
+                    const ok = await requestConfirm({
+                      title: "Reset ALL Draft Assignments?",
+                      message:
+                        "Reset ALL draft seat assignments (including pinned draft seats and companion holds)?",
+                      confirmLabel: "Reset Draft",
+                      variant: "danger",
+                    });
+                    if (ok) {
                       runAction(
                         { action: "reset_draft" },
                         "All draft seat assignments have been reset."
@@ -620,12 +631,14 @@ export default function AdminPhase3SeatingPage() {
                 <button
                   type="button"
                   disabled={busy || assignedAttendees.length === 0}
-                  onClick={() => {
-                    if (
-                      confirm(
-                        `Publish ${assignedAttendees.length} seat assignment(s) and email all seated members?`
-                      )
-                    ) {
+                  onClick={async () => {
+                    const ok = await requestConfirm({
+                      title: "Publish & Notify Members?",
+                      message: `Publish ${assignedAttendees.length} seat assignment(s) and email all seated members?`,
+                      confirmLabel: "Publish & Notify",
+                      variant: "primary",
+                    });
+                    if (ok) {
                       runAction(
                         { action: "publish_and_notify" },
                         "Phase 3 seat assignments published and notification emails sent."

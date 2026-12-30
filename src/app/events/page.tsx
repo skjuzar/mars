@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { PortalShell, type FamilyContextState } from "@/components/PortalShell";
 import { DataTable } from "@/components/DataTable";
+import { requestConfirm, showToast } from "@/lib/ui-feedback";
 import { AddressAutocomplete } from "@/components/AddressAutocomplete";
 import { SeatPicker } from "@/components/SeatPicker";
 import { formatDualDate } from "@/lib/hijri";
@@ -126,7 +127,7 @@ export default function EventsPage() {
     () =>
       (ctx?.familyMembers || []).filter((m) =>
         selectedEvent?.event_type === "sherullah"
-          ? m.is_adult || (m.age ?? 0) >= 7
+          ? m.is_adult || m.is_sherullah_eligible || (m.age ?? 0) >= 7
           : m.is_adult
       ),
     [ctx, selectedEvent?.event_type]
@@ -467,8 +468,15 @@ export default function EventsPage() {
   };
 
   const handleCancelSignup = async (id: string) => {
-    if (!confirm("Cancel this sign-up?")) return;
+    const ok = await requestConfirm({
+      title: "Cancel Sign-Up?",
+      message: "Are you sure you want to cancel this sign-up?",
+      confirmLabel: "Cancel Sign-Up",
+      variant: "danger",
+    });
+    if (!ok) return;
     await fetch(`/api/signups?id=${id}`, { method: "DELETE" });
+    showToast("Sign-up cancelled.", "success");
     loadAll();
     if (selectedEvent?.event_type === "sherullah") {
       loadSherullahState(selectedEvent.id);
@@ -594,9 +602,13 @@ export default function EventsPage() {
       existingReg.jaali_quota_days > 0 &&
       (shEligible === false || shJaaliReq === false)
     ) {
-      const ok = confirm(
-        "This update makes you ineligible for Jaali sitting. Your allocated Jaali quota and any booked Jaali seats will be released. Continue?"
-      );
+      const ok = await requestConfirm({
+        title: "Release Jaali Quota?",
+        message:
+          "This update makes you ineligible for Jaali sitting. Your allocated Jaali quota and any booked Jaali seats will be released. Continue?",
+        confirmLabel: "Continue",
+        variant: "danger",
+      });
       if (!ok) return;
     }
     await submitSherullahPhase1();
@@ -642,7 +654,13 @@ export default function EventsPage() {
 
   const handleSherullahReleaseJaali = async (slotId: string) => {
     if (!selectedEvent || !selectedIts) return;
-    if (!confirm("Release your Jaali seat for this date?")) return;
+    const ok = await requestConfirm({
+      title: "Release Jaali Seat?",
+      message: "Release your Jaali seat for this date?",
+      confirmLabel: "Release Seat",
+      variant: "danger",
+    });
+    if (!ok) return;
     setShBusy(true);
     setFeedback(null);
     try {
@@ -1263,7 +1281,7 @@ export default function EventsPage() {
                   >
                     {adultFamilyMembers.map((m) => (
                       <option key={m.its_number} value={m.its_number}>
-                        {m.first_name} {m.last_name} (ITS: {m.its_number} &bull; Age {m.age})
+                        {m.first_name} {m.last_name} (ITS: {m.its_number})
                       </option>
                     ))}
                   </select>
@@ -1319,7 +1337,7 @@ export default function EventsPage() {
                           <span className="text-[11px] text-slate-400">
                             {m.is_adult ||
                             (selectedEvent.event_type === "sherullah" &&
-                              (m.age ?? 0) >= 7)
+                              (m.is_sherullah_eligible || (m.age ?? 0) >= 7))
                               ? "Not signed up"
                               : selectedEvent.event_type === "sherullah"
                               ? "Under 7"
@@ -1538,7 +1556,7 @@ export default function EventsPage() {
                             )}
                           </div>
                           {member ? (
-                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm text-slate-900">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm text-slate-900">
                               <div>
                                 <span className="text-xs font-medium text-slate-600 block">
                                   Name
@@ -1558,12 +1576,6 @@ export default function EventsPage() {
                                   HOF ID
                                 </span>
                                 <span className="font-semibold">{member.hof_id}</span>
-                              </div>
-                              <div>
-                                <span className="text-xs font-medium text-slate-600 block">
-                                  Age
-                                </span>
-                                <span className="font-semibold">{member.age}</span>
                               </div>
                             </div>
                           ) : null}

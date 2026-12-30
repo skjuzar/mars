@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedContext } from "@/lib/auth-helper";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { hasAnyKpiPermission, hasPermission } from "@/lib/permissions";
 import { calculateAgeFromYob } from "@/lib/validation";
 import { computeSherullahQuota } from "@/lib/sherullah";
 import { computeLqCapacityDemand } from "@/lib/phase3-seating";
@@ -52,9 +53,24 @@ function normalizeSeatType(raw: string | null | undefined): BookableType | null 
 
 export async function GET(request: NextRequest) {
   const ctx = await getAuthenticatedContext();
-  if (!ctx || (ctx.role !== "admin" && ctx.role !== "super_admin")) {
+  if (
+    !ctx ||
+    !hasAnyKpiPermission(ctx.role, ctx.adminAccessMode, ctx.adminPermissions)
+  ) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
+
+  const canKpi = (kpiId: string) =>
+    hasPermission(ctx.role, ctx.adminAccessMode, ctx.adminPermissions, `kpi:${kpiId}`);
+
+  const allowedKpis = [
+    "seating",
+    "members",
+    "sherullah_quota",
+    "sherullah_unsigned",
+    "lq_capacity",
+    "rolling_attendance",
+  ].filter(canKpi);
 
   const admin = createAdminClient();
   const [{ data: versions, error: vErr }, { data: rawCollections }] =
@@ -639,22 +655,25 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json(
     {
-      versions: versions || [],
-      collections: collections.map(({ id, collection_name, is_active }) => ({
-        id,
-        collection_name,
-        is_active,
-      })),
-      selectedVersionId: effectiveSelection,
-      totalCapacity,
-      bySeatType: totalByType,
-      byFloor: Array.from(floorMap.values()),
-      memberKpis,
+      allowedKpis,
+      versions: canKpi("seating") ? versions || [] : [],
+      collections: canKpi("seating")
+        ? collections.map(({ id, collection_name, is_active }) => ({
+            id,
+            collection_name,
+            is_active,
+          }))
+        : [],
+      selectedVersionId: canKpi("seating") ? effectiveSelection : "",
+      totalCapacity: canKpi("seating") ? totalCapacity : 0,
+      bySeatType: canKpi("seating") ? totalByType : emptyTypeCounts(),
+      byFloor: canKpi("seating") ? Array.from(floorMap.values()) : [],
+      memberKpis: canKpi("members") ? memberKpis : null,
       sherullahEvents: sherullahEvents || [],
-      sherullahQuotaKpi,
-      sherullahUnsignedKpi,
-      lqCapacityDemand,
-      rollingFiveDays,
+      sherullahQuotaKpi: canKpi("sherullah_quota") ? sherullahQuotaKpi : null,
+      sherullahUnsignedKpi: canKpi("sherullah_unsigned") ? sherullahUnsignedKpi : null,
+      lqCapacityDemand: canKpi("lq_capacity") ? lqCapacityDemand : null,
+      rollingFiveDays: canKpi("rolling_attendance") ? rollingFiveDays : [],
     },
     {
       headers: {

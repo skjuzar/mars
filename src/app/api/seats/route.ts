@@ -469,6 +469,8 @@ export async function POST(request: NextRequest) {
   const cols = Math.min(40, Math.max(1, Number(layout_cols || 10)));
   const startRowNum = Math.max(1, Number(start_row || 1));
   const prefix = seat_prefix ? String(seat_prefix).trim() : "";
+  const numberingDirection =
+    body.numbering_direction === "rtl" ? "rtl" : "ltr";
 
   const { data: zone, error: zoneErr } = await admin
     .from("seat_zones")
@@ -503,10 +505,11 @@ export async function POST(request: NextRequest) {
     const rowNum = startRowNum + r;
     const rowLabel = String(rowNum);
     for (let c = 1; c <= cols; c++) {
+      const seatColNum = numberingDirection === "rtl" ? cols - c + 1 : c;
       seatsToInsert.push({
         zone_id: zone.id,
         row_label: rowLabel,
-        seat_number: `${prefix}${rowLabel}-${c}`,
+        seat_number: `${prefix}${rowLabel}-${seatColNum}`,
         grid_x: c,
         grid_y: r + 1,
         seat_type: "general",
@@ -595,21 +598,32 @@ export async function PATCH(request: NextRequest) {
   const existingCoordSet = new Set(
     existingSeats.map((s) => `${s.grid_x}:${s.grid_y}`)
   );
-  const startRowNum = Math.max(1, Number(existingZone.start_row || 1));
+  const oldStartRow = Math.max(1, Number(existingZone.start_row || 1));
+  const startRowNum =
+    body.start_row !== undefined
+      ? Math.max(1, Number(body.start_row || 1))
+      : oldStartRow;
+  const startRowChanged = startRowNum !== oldStartRow;
   const prefix = existingZone.seat_prefix
     ? String(existingZone.seat_prefix).trim()
     : "";
   const seatsToInsert = [];
+
+  const renumberDirection: "ltr" | "rtl" | null =
+    body.renumber_direction === "ltr" || body.renumber_direction === "rtl"
+      ? body.renumber_direction
+      : null;
 
   for (let r = 0; r < newRows; r++) {
     const rowNum = startRowNum + r;
     const rowLabel = String(rowNum);
     for (let c = 1; c <= newCols; c++) {
       if (!existingCoordSet.has(`${c}:${r + 1}`)) {
+        const seatColNum = renumberDirection === "rtl" ? newCols - c + 1 : c;
         seatsToInsert.push({
           zone_id: zoneId,
           row_label: rowLabel,
-          seat_number: `${prefix}${rowLabel}-${c}`,
+          seat_number: `${prefix}${rowLabel}-${seatColNum}`,
           grid_x: c,
           grid_y: r + 1,
           seat_type: "general",
@@ -625,9 +639,45 @@ export async function PATCH(request: NextRequest) {
     }
   }
 
+  if (renumberDirection || startRowChanged) {
+    const { data: allZoneSeats } = await admin
+      .from("seats")
+      .select("id, row_label, seat_number, grid_x, grid_y")
+      .eq("zone_id", zoneId);
+    const updates = (allZoneSeats || []).map((s) => {
+      const nextRowLabel = String(startRowNum + (s.grid_y || 1) - 1);
+      let seatColPart = String(s.grid_x);
+      if (renumberDirection === "rtl") {
+        seatColPart = String(newCols - s.grid_x + 1);
+      } else if (renumberDirection === "ltr") {
+        seatColPart = String(s.grid_x);
+      } else if (s.seat_number && s.seat_number.includes("-")) {
+        const parts = s.seat_number.split("-");
+        seatColPart = parts[parts.length - 1] || String(s.grid_x);
+      }
+      return {
+        id: s.id,
+        row_label: nextRowLabel,
+        seat_number: `${prefix}${nextRowLabel}-${seatColPart}`,
+      };
+    });
+    for (let i = 0; i < updates.length; i += 50) {
+      const batch = updates.slice(i, i + 50);
+      await Promise.all(
+        batch.map((u) =>
+          admin
+            .from("seats")
+            .update({ row_label: u.row_label, seat_number: u.seat_number })
+            .eq("id", u.id)
+        )
+      );
+    }
+  }
+
   const updatePayload: Record<string, unknown> = {
     layout_rows: newRows,
     layout_cols: newCols,
+    start_row: startRowNum,
   };
   if (body.zone_name !== undefined && String(body.zone_name).trim()) {
     updatePayload.zone_name = String(body.zone_name).trim();

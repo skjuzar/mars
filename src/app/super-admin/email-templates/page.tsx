@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Edit, Eye, Inbox, Mail, Plus, RefreshCw, Save, Send, Trash2, X } from "lucide-react";
 import { PortalShell } from "@/components/PortalShell";
+import { requestConfirm, showToast } from "@/lib/ui-feedback";
 import type { EmailTemplate, EmailTriggerType, UserRole } from "@/types/database";
 
 interface EmailQueueRow {
@@ -150,16 +151,26 @@ export default function SuperAdminEmailTemplatesPage() {
     const ids = Array.from(selectedQueueIds);
     if ((action === "send_selected" || action === "delete_selected") && ids.length === 0) {
       setMsg("Please select at least one email in the queue.");
+      showToast("Please select at least one email in the queue.", "info");
       return;
     }
-    if (action === "delete_all" && !confirm("Delete ALL emails from the queue?")) {
-      return;
+    if (action === "delete_all") {
+      const confirmed = await requestConfirm({
+        title: "Delete All Queued Emails?",
+        message: "This will permanently delete ALL emails from the queue.",
+        confirmLabel: "Delete All",
+        variant: "danger",
+      });
+      if (!confirmed) return;
     }
-    if (
-      action === "delete_selected" &&
-      !confirm(`Delete ${ids.length} selected email(s) from the queue?`)
-    ) {
-      return;
+    if (action === "delete_selected") {
+      const confirmed = await requestConfirm({
+        title: `Delete ${ids.length} Selected Email(s)?`,
+        message: `Remove ${ids.length} selected email(s) from the queue?`,
+        confirmLabel: `Delete (${ids.length})`,
+        variant: "danger",
+      });
+      if (!confirmed) return;
     }
     if (action === "send_all" || action === "send_selected") {
       const targetDesc =
@@ -167,9 +178,13 @@ export default function SuperAdminEmailTemplatesPage() {
           ? `to the Default Redirect Email (${redirectTo || "NOT SET"})`
           : "to their ORIGINAL recipients (Live Send mode)";
       const countDesc = action === "send_all" ? "all queued/failed" : `${ids.length} selected`;
-      if (!confirm(`Send ${countDesc} email(s) ${targetDesc}?`)) {
-        return;
-      }
+      const confirmed = await requestConfirm({
+        title: "Send Queued Emails?",
+        message: `Send ${countDesc} email(s) ${targetDesc}?`,
+        confirmLabel: "Send Emails",
+        variant: "primary",
+      });
+      if (!confirmed) return;
     }
 
     setMsg(null);
@@ -252,8 +267,15 @@ export default function SuperAdminEmailTemplatesPage() {
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm("Delete this email template?")) return;
+    const confirmed = await requestConfirm({
+      title: "Delete Email Template?",
+      message: "Are you sure you want to delete this email template?",
+      confirmLabel: "Delete Template",
+      variant: "danger",
+    });
+    if (!confirmed) return;
     await fetch(`/api/super-admin/email-templates?id=${id}`, { method: "DELETE" });
+    showToast("Email template deleted.", "success");
     loadTemplates();
   };
 

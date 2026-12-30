@@ -51,6 +51,7 @@ async function sendSlotNotificationEmail(
     eventDate: string;
     eventTime: string;
     seatNumber: string;
+    createdBy?: string;
   }
 ) {
   const [{ data: mp }, { data: contacts }] = await Promise.all([
@@ -92,6 +93,9 @@ async function sendSlotNotificationEmail(
     htmlContent: templateTextToHtml(
       renderTemplateString(tmpl.body_template, vars)
     ),
+    eventId: params.eventId,
+    eventType: "sherullah",
+    createdBy: params.createdBy,
   });
 }
 
@@ -614,6 +618,9 @@ export async function POST(request: NextRequest) {
         htmlContent: templateTextToHtml(
           renderTemplateString(tmpl.body_template, vars)
         ),
+        eventId,
+        eventType: "sherullah",
+        createdBy: ctx.user.email || undefined,
       });
     }
 
@@ -1076,6 +1083,7 @@ export async function POST(request: NextRequest) {
           eventDate: slot.event_date,
           eventTime: slot.time_slot_label,
           seatNumber,
+          createdBy: ctx.user.email || undefined,
         }),
         sendSlotNotificationEmail(admin, {
           eventId,
@@ -1086,9 +1094,24 @@ export async function POST(request: NextRequest) {
           eventDate: slot.event_date,
           eventTime: slot.time_slot_label,
           seatNumber,
+          createdBy: ctx.user.email || undefined,
         }),
       ]);
     }
+
+    await logAuditEvent(admin, {
+      actorEmail: ctx.user.email || "unknown",
+      action: "jaali_noshow_hadiya",
+      targetType: "event_signups",
+      targetId: seatId,
+      eventId,
+      details: {
+        slotId,
+        seatNumber,
+        assignedTo: wlEntry.its_number,
+        hadiyaFrom: noshowSu.its_number,
+      },
+    });
 
     return NextResponse.json({
       success: true,
@@ -1171,8 +1194,18 @@ export async function POST(request: NextRequest) {
         eventDate: slot.event_date,
         eventTime: slot.time_slot_label,
         seatNumber: freeSeat.seat_number,
+        createdBy: ctx.user.email || undefined,
       });
     }
+    await logAuditEvent(admin, {
+      actorEmail: ctx.user.email || "unknown",
+      action: "jaali_manual_assign",
+      targetType: "event_signups",
+      targetId: itsNumber,
+      eventId,
+      details: { slotId, seatId: freeSeat.id, seatNumber: freeSeat.seat_number },
+    });
+
     return NextResponse.json({
       success: true,
       seat_number: freeSeat.seat_number,
@@ -1306,10 +1339,20 @@ export async function POST(request: NextRequest) {
           eventDate: slot.event_date,
           eventTime: slot.time_slot_label,
           seatNumber: seat.seat_number,
+          createdBy: ctx.user.email || undefined,
         });
       }
       assignedCount += 1;
     }
+
+    await logAuditEvent(admin, {
+      actorEmail: ctx.user.email || "unknown",
+      action: "jaali_release_waitlist",
+      targetType: "event_days_slots",
+      targetId: slotId,
+      eventId,
+      details: { assignedCount, includeReserved },
+    });
 
     return NextResponse.json({ success: true, assignedCount });
   }
@@ -1374,6 +1417,9 @@ export async function POST(request: NextRequest) {
             htmlContent: templateTextToHtml(
               renderTemplateString(tmpl.body_template, vars)
             ),
+            eventId,
+            eventType: "sherullah",
+            createdBy: ctx.user.email || undefined,
           });
           notifiedEmails.push(email);
         }
@@ -1391,6 +1437,7 @@ export async function POST(request: NextRequest) {
       action: "calculate_jaali_quotas",
       targetType: "event",
       targetId: eventId,
+      eventId,
       details: {
         updatedCount,
         notifiedCount: notifiedEmails.length,
@@ -1444,6 +1491,7 @@ export async function POST(request: NextRequest) {
       action: "reset_jaali_quotas",
       targetType: "event",
       targetId: eventId,
+      eventId,
       details: { resetCount: (resetRegs || []).length },
     });
 
@@ -1512,6 +1560,9 @@ export async function POST(request: NextRequest) {
         bcc: bccEmails.slice(i, i + 50).map((email) => ({ email })),
         subject,
         htmlContent,
+        eventId,
+        eventType: "sherullah",
+        createdBy: ctx.user.email || undefined,
       });
     }
 

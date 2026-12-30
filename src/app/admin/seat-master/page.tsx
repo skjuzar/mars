@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { PortalShell } from "@/components/PortalShell";
 import { SeatPicker } from "@/components/SeatPicker";
+import { requestConfirm, showToast } from "@/lib/ui-feedback";
 import type {
   Seat,
   SeatMasterCollection,
@@ -63,6 +64,8 @@ export default function AdminSeatMasterPage() {
   const [editZonePos, setEditZonePos] = useState<"left" | "middle" | "right" | "full">("full");
   const [editZoneRows, setEditZoneRows] = useState(10);
   const [editZoneCols, setEditZoneCols] = useState(5);
+  const [editZoneStartRow, setEditZoneStartRow] = useState(1);
+  const [editRenumberDirection, setEditRenumberDirection] = useState<"" | "ltr" | "rtl">("");
   const [zoneMsg, setZoneMsg] = useState<string | null>(null);
 
   // Section builder fields
@@ -74,6 +77,7 @@ export default function AdminSeatMasterPage() {
   const [rows, setRows] = useState(10);
   const [cols, setCols] = useState(5);
   const [seatPrefix, setSeatPrefix] = useState("");
+  const [numberingDirection, setNumberingDirection] = useState<"ltr" | "rtl">("ltr");
   const [walkwayGap, setWalkwayGap] = useState(true);
 
   // Brush & Range helpers
@@ -169,8 +173,15 @@ export default function AdminSeatMasterPage() {
   };
 
   const handleDeleteCollection = async (id: string) => {
-    if (!confirm("Delete this Seat Master collection?")) return;
+    const ok = await requestConfirm({
+      title: "Delete Collection?",
+      message: "Delete this Seat Master collection?",
+      confirmLabel: "Delete Collection",
+      variant: "danger",
+    });
+    if (!ok) return;
     await fetch(`/api/seat-master/collections?id=${id}`, { method: "DELETE" });
+    showToast("Seat Master collection deleted.", "success");
     loadCollections();
   };
 
@@ -245,10 +256,16 @@ export default function AdminSeatMasterPage() {
   };
 
   const handleDeleteVersion = async () => {
-    if (!versionId || !confirm("Delete this Seat Master version and all its sections?")) {
-      return;
-    }
+    if (!versionId) return;
+    const ok = await requestConfirm({
+      title: "Delete Version?",
+      message: "Delete this Seat Master version and all its sections?",
+      confirmLabel: "Delete Version",
+      variant: "danger",
+    });
+    if (!ok) return;
     await fetch(`/api/seat-master/versions?id=${versionId}`, { method: "DELETE" });
+    showToast("Seat Master version deleted.", "success");
     setVersionId("");
     loadVersions();
   };
@@ -268,6 +285,7 @@ export default function AdminSeatMasterPage() {
         position,
         start_row: startRow,
         seat_prefix: seatPrefix.trim() || null,
+        numbering_direction: numberingDirection,
         walkway_gap: walkwayGap,
         layout_rows: rows,
         layout_cols: cols,
@@ -278,14 +296,23 @@ export default function AdminSeatMasterPage() {
   };
 
   const handleDeleteZone = async (zId: string) => {
-    if (!confirm("Delete this section and all its seats?")) return;
+    const ok = await requestConfirm({
+      title: "Delete Section?",
+      message: "Delete this section and all its seats?",
+      confirmLabel: "Delete Section",
+      variant: "danger",
+    });
+    if (!ok) return;
     setZoneMsg(null);
     const res = await fetch(`/api/seats?zoneId=${zId}`, { method: "DELETE" });
     if (!res.ok) {
       const d = await res.json().catch(() => ({}));
-      setZoneMsg(d.error || "Failed to delete section.");
+      const err = d.error || "Failed to delete section.";
+      setZoneMsg(err);
+      showToast(err, "error");
       return;
     }
+    showToast("Section deleted.", "success");
     if (editingZoneId === zId) setEditingZoneId(null);
     loadZones(versionId);
   };
@@ -317,6 +344,8 @@ export default function AdminSeatMasterPage() {
     setEditZonePos((z.position as "left" | "middle" | "right" | "full") || "full");
     setEditZoneRows(z.layout_rows || 5);
     setEditZoneCols(z.layout_cols || 10);
+    setEditZoneStartRow(z.start_row || 1);
+    setEditRenumberDirection("");
   };
 
   const handleSaveZoneEdit = async (e: React.FormEvent) => {
@@ -334,6 +363,10 @@ export default function AdminSeatMasterPage() {
         position: editZonePos,
         layout_rows: editZoneRows,
         layout_cols: editZoneCols,
+        start_row: editZoneStartRow,
+        ...(editRenumberDirection
+          ? { renumber_direction: editRenumberDirection }
+          : {}),
       }),
     });
     const d = await res.json().catch(() => ({}));
@@ -370,7 +403,10 @@ export default function AdminSeatMasterPage() {
 
   const handleBulkSeatsClick = async (seatIds: string[]) => {
     if (brush === "vip_assign") {
-      alert("Select a non-VIP-ITS brush (e.g. Jaali, Chair, VIP) for row/column bulk tagging.");
+      showToast(
+        "Select a non-VIP-ITS brush (e.g. Jaali, Chair, VIP) for row/column bulk tagging.",
+        "info"
+      );
       return;
     }
     await applySeatTypeToIds(seatIds, brush);
@@ -915,15 +951,28 @@ export default function AdminSeatMasterPage() {
                 </div>
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                    Seat Prefix
+                    Seat Prefix &amp; Order
                   </label>
-                  <input
-                    type="text"
-                    value={seatPrefix}
-                    onChange={(e) => setSeatPrefix(e.target.value)}
-                    placeholder="e.g. L-"
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
-                  />
+                  <div className="flex gap-1">
+                    <input
+                      type="text"
+                      value={seatPrefix}
+                      onChange={(e) => setSeatPrefix(e.target.value)}
+                      placeholder="e.g. L-"
+                      className="w-1/2 px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
+                    />
+                    <select
+                      value={numberingDirection}
+                      onChange={(e) =>
+                        setNumberingDirection(e.target.value as "ltr" | "rtl")
+                      }
+                      title="Seat Numbering Direction"
+                      className="w-1/2 px-1.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="ltr">L → R</option>
+                      <option value="rtl">R → L</option>
+                    </select>
+                  </div>
                 </div>
                 <div className="flex flex-col gap-1.5">
                   <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
@@ -1036,6 +1085,20 @@ export default function AdminSeatMasterPage() {
                     </div>
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Start Row
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        value={editZoneStartRow}
+                        onChange={(e) =>
+                          setEditZoneStartRow(Math.max(1, Number(e.target.value) || 1))
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                         Position
                       </label>
                       <select
@@ -1078,6 +1141,24 @@ export default function AdminSeatMasterPage() {
                         onChange={(e) => setEditZoneCols(Number(e.target.value) || 1)}
                         className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
                       />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Seat Numbering
+                      </label>
+                      <select
+                        value={editRenumberDirection}
+                        onChange={(e) =>
+                          setEditRenumberDirection(
+                            e.target.value as "" | "ltr" | "rtl"
+                          )
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                      >
+                        <option value="">Keep Existing</option>
+                        <option value="ltr">Renumber L → R</option>
+                        <option value="rtl">Renumber R → L</option>
+                      </select>
                     </div>
                     <div className="flex items-center gap-2">
                       <button

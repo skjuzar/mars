@@ -531,6 +531,7 @@ export async function DELETE(request: NextRequest) {
     action: "delete_event",
     targetType: "event",
     targetId: id,
+    eventId: id,
     details: { title: ev?.title || null },
   });
   return NextResponse.json({ success: true });

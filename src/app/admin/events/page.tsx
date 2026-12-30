@@ -5,6 +5,7 @@ import { ColumnDef } from "@tanstack/react-table";
 import { CalendarPlus, Edit, Eye, Plus, Save, Trash2, X } from "lucide-react";
 import { PortalShell } from "@/components/PortalShell";
 import { DataTable } from "@/components/DataTable";
+import { requestConfirm, showToast } from "@/lib/ui-feedback";
 import { AddressAutocomplete } from "@/components/AddressAutocomplete";
 import { DatePicker } from "@/components/DatePicker";
 import { formatDualDate } from "@/lib/hijri";
@@ -251,13 +252,15 @@ export default function AdminEventsPage() {
     eventId: string,
     action: "calculate_quotas" | "send_phase1_reminder" | "reset_jaali_quotas"
   ) => {
-    if (
-      action === "reset_jaali_quotas" &&
-      !confirm(
-        "Reset Jaali seat allocation quota to 0 for ALL members, release all Phase 2 Jaali seats, clear the waitlist, and return this event to Phase 1? You can recalculate quotas again later."
-      )
-    ) {
-      return;
+    if (action === "reset_jaali_quotas") {
+      const ok = await requestConfirm({
+        title: "Reset Jaali Quotas?",
+        message:
+          "Reset Jaali seat allocation quota to 0 for ALL members, release all Phase 2 Jaali seats, clear the waitlist, and return this event to Phase 1? You can recalculate quotas again later.",
+        confirmLabel: "Reset Jaali Quotas",
+        variant: "danger",
+      });
+      if (!ok) return;
     }
     setSherullahBusy(action);
     setSherullahActionMsg(null);
@@ -479,8 +482,15 @@ export default function AdminEventsPage() {
   };
 
   const handleDelete = async (id: string, title: string) => {
-    if (!confirm(`Delete event "${title}"?`)) return;
+    const ok = await requestConfirm({
+      title: "Delete Event?",
+      message: `Are you sure you want to delete event "${title}"?`,
+      confirmLabel: "Delete Event",
+      variant: "danger",
+    });
+    if (!ok) return;
     await fetch(`/api/events?id=${id}`, { method: "DELETE" });
+    showToast(`Event "${title}" deleted.`, "success");
     loadEvents();
   };
 

@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Calendar, CheckCircle2, Trash2, Users, Armchair } from "lucide-react";
 import { PortalShell, type FamilyContextState } from "@/components/PortalShell";
+import { requestConfirm, showToast } from "@/lib/ui-feedback";
 import { formatDualDate } from "@/lib/hijri";
 import type { EventRecord, EventSignup } from "@/types/database";
 
@@ -38,8 +39,15 @@ export default function DashboardPage() {
   );
 
   const handleCancel = async (id: string) => {
-    if (!confirm("Cancel this event sign-up?")) return;
+    const confirmed = await requestConfirm({
+      title: "Cancel Sign-Up?",
+      message: "Are you sure you want to cancel this event sign-up?",
+      confirmLabel: "Cancel Sign-Up",
+      variant: "danger",
+    });
+    if (!confirmed) return;
     await fetch(`/api/signups?id=${id}`, { method: "DELETE" });
+    showToast("Sign-up cancelled.", "success");
     loadData();
   };
 
@@ -82,7 +90,7 @@ export default function DashboardPage() {
                     {m.first_name} {m.last_name}
                   </div>
                   <div className="text-xs text-slate-500">
-                    ITS: {m.its_number} &bull; Age: {m.age} (YOB {m.yob})
+                    ITS: {m.its_number}
                   </div>
                   <div className="flex flex-wrap gap-1.5 mt-2">
                     <span

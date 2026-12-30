@@ -151,6 +151,7 @@ interface KpiResponse {
   } | null;
   lqCapacityDemand?: LqCapacityDemandSummary | null;
   rollingFiveDays?: RollingDayAttendance[];
+  allowedKpis?: KpiMenuId[];
 }
 
 const SEAT_TYPE_META: Array<{
@@ -256,16 +257,32 @@ export default function AdminKpisPage() {
     members: HofMemberItem[];
   } | null>(null);
 
+  const [kpiForbidden, setKpiForbidden] = useState(false);
+
   const loadKpis = (targetVersionId?: string, targetEventId?: string) => {
     const params = new URLSearchParams();
     if (targetVersionId) params.set("versionId", targetVersionId);
     if (targetEventId) params.set("sherullahEventId", targetEventId);
     const qs = params.toString() ? `?${params.toString()}` : "";
     fetch(`/api/admin/kpis${qs}`)
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => {
+        if (r.status === 403) {
+          setKpiForbidden(true);
+          return null;
+        }
+        return r.ok ? r.json() : null;
+      })
       .then((d: KpiResponse | null) => {
         if (d) {
+          setKpiForbidden(false);
           setData(d);
+          if (
+            Array.isArray(d.allowedKpis) &&
+            d.allowedKpis.length > 0 &&
+            !d.allowedKpis.includes(activeKpi)
+          ) {
+            setActiveKpi(d.allowedKpis[0]);
+          }
           if (!targetVersionId && d.selectedVersionId) {
             setVersionId(d.selectedVersionId);
           }
@@ -281,7 +298,7 @@ export default function AdminKpisPage() {
     loadKpis();
   }, []);
 
-  const kpiMenuItems: Array<{
+  const allKpiMenuItems: Array<{
     id: KpiMenuId;
     label: string;
     desc: string;
@@ -325,6 +342,10 @@ export default function AdminKpisPage() {
     },
   ];
 
+  const kpiMenuItems = data?.allowedKpis
+    ? allKpiMenuItems.filter((item) => data.allowedKpis!.includes(item.id))
+    : allKpiMenuItems;
+
   const mk = data?.memberKpis;
   const sq = data?.sherullahQuotaKpi;
   const su = data?.sherullahUnsignedKpi;
@@ -346,49 +367,56 @@ export default function AdminKpisPage() {
           </div>
         </div>
 
+        {kpiForbidden ? (
+          <div className="bg-white rounded-xl border border-rose-200 p-6 text-sm text-rose-700">
+            Access Denied: You do not have permission to view Admin KPIs.
+          </div>
+        ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left KPI Navigation Menu */}
-          <aside className="lg:col-span-3 bg-white rounded-xl border border-slate-200 p-3 shadow-sm space-y-1.5">
-            <div className="px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+          <aside className="lg:col-span-3 bg-white rounded-xl border border-slate-200 p-3 shadow-sm space-y-2">
+            <div className="px-1 py-0.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
               Available KPI&apos;s
             </div>
-            {kpiMenuItems.map((item) => {
-              const Icon = item.icon;
-              const selected = activeKpi === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setActiveKpi(item.id);
-                    loadKpis(versionId || undefined, sherullahEventId || undefined);
-                  }}
-                  className={`w-full text-left px-3 py-2.5 rounded-lg flex items-start gap-2.5 transition-colors ${
-                    selected
-                      ? "bg-emerald-800 text-white shadow-sm"
-                      : "hover:bg-slate-100 text-slate-800"
-                  }`}
-                >
-                  <Icon
-                    className={`w-4 h-4 mt-0.5 shrink-0 ${
-                      selected ? "text-amber-300" : "text-emerald-700"
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:flex lg:flex-col gap-1.5">
+              {kpiMenuItems.map((item) => {
+                const Icon = item.icon;
+                const selected = activeKpi === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveKpi(item.id);
+                      loadKpis(versionId || undefined, sherullahEventId || undefined);
+                    }}
+                    className={`w-full min-h-[44px] text-left px-2.5 py-2 rounded-lg flex items-start gap-2 transition-colors ${
+                      selected
+                        ? "bg-emerald-800 text-white shadow-sm"
+                        : "hover:bg-slate-100 text-slate-800 bg-slate-50/70 lg:bg-transparent"
                     }`}
-                  />
-                  <div>
-                    <div className="text-sm font-semibold leading-tight">
-                      {item.label}
-                    </div>
-                    <div
-                      className={`text-[11px] mt-0.5 ${
-                        selected ? "text-emerald-100/90" : "text-slate-500"
+                  >
+                    <Icon
+                      className={`w-4 h-4 mt-0.5 shrink-0 ${
+                        selected ? "text-amber-300" : "text-emerald-700"
                       }`}
-                    >
-                      {item.desc}
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs sm:text-sm font-semibold leading-tight">
+                        {item.label}
+                      </div>
+                      <div
+                        className={`hidden sm:block text-[11px] mt-0.5 ${
+                          selected ? "text-emerald-100/90" : "text-slate-500"
+                        }`}
+                      >
+                        {item.desc}
+                      </div>
                     </div>
-                  </div>
-                </button>
-              );
-            })}
+                  </button>
+                );
+              })}
+            </div>
           </aside>
 
           {/* Right KPI Display Panel */}
@@ -1645,6 +1673,7 @@ export default function AdminKpisPage() {
             )}
           </section>
         </div>
+        )}
       </div>
 
       {/* Ineligible Jaali Reasons Audit Modal */}

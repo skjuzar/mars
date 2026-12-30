@@ -15,6 +15,8 @@ import {
 } from "lucide-react";
 import { PortalShell, type FamilyContextState } from "@/components/PortalShell";
 import { DataTable } from "@/components/DataTable";
+import { requestConfirm, showToast } from "@/lib/ui-feedback";
+import { ADMIN_PERMISSION_DEFS } from "@/lib/permissions";
 import {
   MAX_IMPORT_FILE_MB,
   parseExcelFileClient,
@@ -149,8 +151,15 @@ export default function AdminMembersPage() {
   };
 
   const handleDelete = async (itsNumber: string) => {
-    if (!confirm(`Delete member ITS ${itsNumber}?`)) return;
+    const confirmed = await requestConfirm({
+      title: "Delete Member?",
+      message: `Are you sure you want to permanently delete member ITS ${itsNumber}?`,
+      confirmLabel: "Delete Member",
+      variant: "danger",
+    });
+    if (!confirmed) return;
     await fetch(`/api/admin/members?itsNumber=${itsNumber}`, { method: "DELETE" });
+    showToast(`Member ITS ${itsNumber} deleted.`, "success");
     loadMembers();
   };
 
@@ -184,32 +193,62 @@ export default function AdminMembersPage() {
   };
 
   const columns: ColumnDef<MemberProfile>[] = [
-    { header: "ITS #", accessorKey: "its_number" },
-    { header: "HOF ID", accessorKey: "hof_id" },
     {
+      id: "name",
       header: "Name",
-      accessorFn: (r) => `${r.first_name} ${r.last_name}`,
+      accessorFn: (r) =>
+        [r.first_name, r.middle_name, r.last_name].filter(Boolean).join(" "),
     },
-    { header: "Age", accessorKey: "age" },
+    { id: "age", header: "Age", accessorKey: "age" },
     {
+      id: "email",
       header: "Email",
       accessorFn: (r) => getDefaultContact(r, "email") || "—",
     },
     {
+      id: "phone",
       header: "Phone",
       accessorFn: (r) => getDefaultContact(r, "phone") || "—",
+      cell: ({ getValue }) => {
+        const val = String(getValue() || "—");
+        const digits = val.replace(/[^+\d]/g, "");
+        if (!digits || val === "—") {
+          return <span>—</span>;
+        }
+        return (
+          <a
+            href={`tel:${digits}`}
+            className="text-emerald-700 hover:text-emerald-900 hover:underline font-medium"
+          >
+            {val}
+          </a>
+        );
+      },
     },
     {
+      id: "chair",
       header: "Chair",
       accessorFn: (r) => (r.chair ? "Yes" : "No"),
     },
     {
+      id: "guest",
       header: "Guest",
       accessorFn: (r) => (r.guest ? "Yes" : "No"),
     },
     ...(ctx?.role === "super_admin"
-      ? [{ header: "Role", accessorKey: "role" as const }]
+      ? [
+          {
+            id: "role",
+            header: "Role",
+            accessorFn: (r: MemberProfile) =>
+              r.role === "admin" && r.admin_access_mode === "custom"
+                ? `admin (custom: ${(r.admin_permissions || []).length})`
+                : r.role,
+          },
+        ]
       : []),
+    { id: "its_number", header: "ITS #", accessorKey: "its_number" },
+    { id: "hof_id", header: "HOF ID", accessorKey: "hof_id" },
     {
       id: "actions",
       header: "Actions",
@@ -237,6 +276,8 @@ export default function AdminMembersPage() {
                   setHofConfirmOpen(false);
                   setEditing({
                     ...row.original,
+                    admin_access_mode: row.original.admin_access_mode || "full",
+                    admin_permissions: row.original.admin_permissions || [],
                     default_email: em === "—" ? "" : em,
                     default_phone: ph === "—" ? "" : ph,
                   });
@@ -389,6 +430,10 @@ export default function AdminMembersPage() {
         <DataTable
           columns={columns}
           data={members}
+          defaultPageSize={50}
+          preferenceKey="admin_members"
+          pinnedColumns={["actions"]}
+          defaultHiddenColumns={["its_number", "hof_id"]}
           searchPlaceholder="Search by ITS, HOF ID, name, city..."
         />
       </div>
@@ -674,6 +719,101 @@ export default function AdminMembersPage() {
                   <option value="super_admin">Super Admin</option>
                 </select>
               </div>
+              {editing.role === "admin" && (
+                <div className="col-span-2 bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-800">
+                      Admin Access Mode
+                    </span>
+                    <div className="flex items-center gap-3 text-xs">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="admin_access_mode"
+                          checked={(editing.admin_access_mode || "full") === "full"}
+                          onChange={() =>
+                            setEditing({ ...editing, admin_access_mode: "full" })
+                          }
+                        />
+                        <span className="font-medium">Full Admin</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="admin_access_mode"
+                          checked={editing.admin_access_mode === "custom"}
+                          onChange={() =>
+                            setEditing({ ...editing, admin_access_mode: "custom" })
+                          }
+                        />
+                        <span className="font-medium">Custom / Granular</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {editing.admin_access_mode === "custom" && (
+                    <div className="space-y-2 pt-1 border-t border-slate-200">
+                      <div className="flex items-center justify-between text-[11px] text-slate-500">
+                        <span>
+                          Select allowed functions &amp; KPIs (empty = Member-only):
+                        </span>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditing({
+                                ...editing,
+                                admin_permissions: ADMIN_PERMISSION_DEFS.map(
+                                  (p) => p.key
+                                ),
+                              })
+                            }
+                            className="text-emerald-700 hover:underline font-semibold"
+                          >
+                            Select All
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditing({ ...editing, admin_permissions: [] })
+                            }
+                            className="text-slate-600 hover:underline font-semibold"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto">
+                        {ADMIN_PERMISSION_DEFS.map((perm) => {
+                          const currentPerms = editing.admin_permissions || [];
+                          const checked = currentPerms.includes(perm.key);
+                          return (
+                            <label
+                              key={perm.key}
+                              className="flex items-center gap-2 text-xs text-slate-700 bg-white px-2 py-1.5 rounded border border-slate-200 cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  const next = checked
+                                    ? currentPerms.filter((p) => p !== perm.key)
+                                    : [...currentPerms, perm.key];
+                                  setEditing({
+                                    ...editing,
+                                    admin_permissions: next,
+                                  });
+                                }}
+                              />
+                              <span className="truncate">{perm.label}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
               <div>
                 <label className="block text-xs text-slate-600 mb-1">
                   Default Email

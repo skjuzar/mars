@@ -21,6 +21,7 @@ const DEFAULTS: {
   import_av_scan_enabled: boolean;
   import_av_fail_closed: boolean;
   import_av_block_macros: boolean;
+  audit_log_retention_days: number;
 } = {
   show_news_feed_after_signin: true,
   allow_secondary_contacts: true,
@@ -40,6 +41,7 @@ const DEFAULTS: {
   import_av_scan_enabled: false,
   import_av_fail_closed: true,
   import_av_block_macros: true,
+  audit_log_retention_days: 30,
 };
 
 const NUMERIC_KEYS = [
@@ -55,6 +57,7 @@ const NUMERIC_KEYS = [
   "lq_child_zone_max_age",
   "lq_infant_max_age",
   "session_idle_timeout_minutes",
+  "audit_log_retention_days",
 ] as const;
 
 export async function GET() {
@@ -117,6 +120,7 @@ export async function POST(request: NextRequest) {
       "import_av_scan_enabled",
       "import_av_fail_closed",
       "import_av_block_macros",
+      "audit_log_retention_days",
     ].includes(key)
   ) {
     return NextResponse.json({ error: "Invalid setting_key" }, { status: 400 });

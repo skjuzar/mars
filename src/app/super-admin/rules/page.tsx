@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { PortalShell } from "@/components/PortalShell";
+import { requestConfirm, showToast } from "@/lib/ui-feedback";
 import { DataTable } from "@/components/DataTable";
 import type { RuleSet, SeatingRule, UserRole } from "@/types/database";
 
@@ -151,8 +152,15 @@ export default function SuperAdminRulesPage() {
   };
 
   const handleDeleteRuleSet = async (id: string) => {
-    if (!confirm("Delete this Rule Set?")) return;
+    const confirmed = await requestConfirm({
+      title: "Delete Rule Set?",
+      message: "Are you sure you want to delete this Rule Set?",
+      confirmLabel: "Delete Rule Set",
+      variant: "danger",
+    });
+    if (!confirmed) return;
     await fetch(`/api/super-admin/rule-sets?id=${id}`, { method: "DELETE" });
+    showToast("Rule Set deleted.", "success");
     loadRuleSets();
   };
 
@@ -223,8 +231,15 @@ export default function SuperAdminRulesPage() {
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm("Delete this rule?")) return;
+    const confirmed = await requestConfirm({
+      title: "Delete Rule?",
+      message: "Are you sure you want to delete this rule?",
+      confirmLabel: "Delete Rule",
+      variant: "danger",
+    });
+    if (!confirmed) return;
     await fetch(`/api/super-admin/rules?id=${id}`, { method: "DELETE" });
+    showToast("Rule deleted.", "success");
     loadRules();
   };
 

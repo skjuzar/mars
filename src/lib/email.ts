@@ -13,6 +13,9 @@ export interface SendEmailInput {
   bcc?: EmailRecipient[];
   subject: string;
   htmlContent: string;
+  eventId?: string;
+  eventType?: string;
+  createdBy?: string;
 }
 
 export interface SendEmailResult {
@@ -50,6 +53,27 @@ export async function getEmailDeliveryConfig(): Promise<{
   }
 }
 
+export function adminRedirectSettingKey(adminEmail: string): string {
+  return `email_queue_redirect_to:${adminEmail.trim().toLowerCase()}`;
+}
+
+export async function getAdminEmailRedirectTo(
+  adminEmail: string
+): Promise<string> {
+  if (!adminEmail.trim()) return "";
+  try {
+    const admin = createAdminClient();
+    const { data } = await admin
+      .from("app_settings")
+      .select("setting_value")
+      .eq("setting_key", adminRedirectSettingKey(adminEmail))
+      .maybeSingle();
+    return String(data?.setting_value || "").trim();
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Sends transactional email using Brevo as primary provider,
  * automatically falling back to Resend if Brevo quota/rate limit is exceeded.
@@ -71,6 +95,9 @@ export async function sendTransactionalEmail(
         subject: input.subject,
         html_content: input.htmlContent,
         status: "queued",
+        event_id: input.eventId || null,
+        event_type: input.eventType || null,
+        created_by: input.createdBy ? input.createdBy.trim().toLowerCase() : null,
       });
       if (!error) {
         return { success: true, provider: "queue" };
