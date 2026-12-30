@@ -6,6 +6,8 @@
   body {
     background-color: #f6f8f7;
     color: #0f172a;
+    font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system,
+      sans-serif;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
